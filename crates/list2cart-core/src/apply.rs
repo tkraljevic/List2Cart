@@ -1216,8 +1216,8 @@ fn validate_and_project_entity(conn: &Connection, v: &Version) -> Result<bool, S
             };
             let qty = millis_to_qty(p.qty_millis);
             conn.execute(
-                "INSERT INTO planned_items (sync_id, list_id, list_sync_id, barcode, name, quantity, unit, estimated_price_cents, checked, updated_at, archived)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                "INSERT INTO planned_items (sync_id, list_id, list_sync_id, barcode, name, quantity, unit, estimated_price_cents, checked, updated_at, archived, store_name)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(sync_id) DO UPDATE SET
                     list_id = excluded.list_id,
                     list_sync_id = excluded.list_sync_id,
@@ -1228,7 +1228,8 @@ fn validate_and_project_entity(conn: &Connection, v: &Version) -> Result<bool, S
                     estimated_price_cents = excluded.estimated_price_cents,
                     checked = excluded.checked,
                     updated_at = excluded.updated_at,
-                    archived = excluded.archived",
+                    archived = excluded.archived,
+                    store_name = excluded.store_name",
                 params![
                     p.sync_id,
                     lid,
@@ -1240,7 +1241,8 @@ fn validate_and_project_entity(conn: &Connection, v: &Version) -> Result<bool, S
                     p.estimated_price_cents,
                     i32::from(p.checked),
                     p.updated_at,
-                    i32::from(v.archived || p.archived)
+                    i32::from(v.archived || p.archived),
+                    p.store_name.trim()
                 ],
             )
             .map_err(|e| format!("Greska projekcije stavke popisa: {e}"))?;

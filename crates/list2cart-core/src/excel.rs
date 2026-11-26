@@ -166,6 +166,7 @@ pub fn export_list_to_xlsx(
         "Procjena po jedinici",
         "Procjena ukupno",
         "Barkod",
+        "Trgovina",
     ];
     for (col, h) in headers.iter().enumerate() {
         sheet
@@ -225,6 +226,9 @@ pub fn export_list_to_xlsx(
         }
         sheet
             .write_string(row, 6, item.barcode.as_deref().unwrap_or(""))
+            .map_err(excel)?;
+        sheet
+            .write_string_with_format(row, 7, &item.store_name, text_fmt)
             .map_err(excel)?;
     }
 
@@ -527,6 +531,7 @@ mod tests {
                 estimated_price_cents: price,
                 checked,
                 updated_at: String::new(),
+                store_name: if id == 1 { "Kaufland" } else { "" }.to_owned(),
             }
         };
         let list = ShoppingList {
@@ -564,6 +569,7 @@ mod tests {
             "Trgovina: Konzum",
             "Zajednički popis",
             "Lino Lada 350 g",
+            "Kaufland",
             "✓",
             "Preostalo za kupiti:",
         ] {

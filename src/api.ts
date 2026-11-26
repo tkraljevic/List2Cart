@@ -218,6 +218,8 @@ export async function addPlannedItem(params: {
   quantity: number;
   unit: Unit;
   estimatedPriceCents: number;
+  /** The store the price holds for; leave out when the item names none. */
+  storeName?: string | null;
 }): Promise<PlannedItem> {
   return invoke<PlannedItem>("add_planned_item", {
     listId: params.listId,
@@ -226,7 +228,19 @@ export async function addPlannedItem(params: {
     quantity: params.quantity,
     unit: params.unit,
     estimatedPriceCents: params.estimatedPriceCents,
+    storeName: params.storeName?.trim() || null,
   });
+}
+
+/** Changes an item's quantity, unit, estimated price and store. */
+export async function updatePlannedItem(params: {
+  itemId: number;
+  quantity: number;
+  unit: Unit;
+  estimatedPriceCents: number;
+  storeName: string;
+}): Promise<void> {
+  return invoke<void>("update_planned_item", { ...params, storeName: params.storeName.trim() || null });
 }
 
 export async function togglePlannedItem(itemId: number, checked: boolean): Promise<void> {

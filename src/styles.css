@@ -577,6 +577,53 @@ input[type="checkbox"] {
   color: var(--text-muted);
 }
 
+.plan-title h2 {
+  margin: 0;
+  font-size: 18px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* The items of one store, under the store's name and what is left to buy there. */
+.plan-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.plan-group + .plan-group {
+  margin-top: 10px;
+}
+
+.plan-group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 0 4px;
+}
+
+.plan-group-head h3 {
+  margin: 0;
+  font-size: 16px;
+  /* The name keeps its width; on a narrow screen the rest moves to the next line. */
+  flex: 1 0 auto;
+}
+
+/* Starts the purchase in this store; small, so the store's name stays the heading. */
+.plan-group-go {
+  min-height: 36px;
+  padding: 6px 12px;
+  font-size: 13px;
+  white-space: nowrap;
+  margin-left: auto;
+}
+
+.plan-group.is-done .plan-group-head h3 {
+  color: var(--text-muted);
+}
+
 .item-copy {
   display: flex;
   flex-direction: column;
@@ -1306,6 +1353,8 @@ input[type="checkbox"] {
 .commerce-lists { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-bottom: 20px; }
 .commerce-list-card { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; text-align: left; cursor: pointer; color: var(--text-main); font: inherit; min-width: 0; }
 .commerce-list-card.is-selected { border-color: var(--primary); box-shadow: 0 0 0 1px var(--primary); }
+.commerce-list-card.is-done strong, .commerce-list-card.is-done .commerce-list-preview { color: var(--text-muted); }
+.list-badge.list-badge-done { background: var(--bg-card-subtle); color: var(--text-muted); border: 1px solid var(--border-subtle); }
 .commerce-list-card strong { font-size: 20px; }
 .commerce-list-preview { overflow-wrap: anywhere; line-height: 1.5; }
 @media (max-width: 768px) { .commerce-lists { grid-template-columns: 1fr; } }

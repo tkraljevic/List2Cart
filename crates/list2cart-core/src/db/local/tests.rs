@@ -1800,6 +1800,82 @@ fn actual_local_commands_produce_full_signed_snapshots_and_replicate() {
 }
 
 #[test]
+fn item_keeps_its_store_through_later_edits_sharing_and_replication() {
+    let a = Database::open_in_memory().unwrap();
+    let b = join_for_test(&a);
+    let list = a.create_shopping_list("Tjedan", None).unwrap();
+    let item = a
+        .add_planned_item_for_store(list.id, None, "Mlijeko", 1.0, Unit::L, 109, "  Konzum ")
+        .unwrap();
+    assert_eq!(item.store_name, "Konzum");
+    a.add_planned_item(list.id, None, "Kruh", 1.0, Unit::Kom, 0)
+        .unwrap();
+    // A later edit of the item writes a whole new version; the store must be in it.
+    a.toggle_planned_item(item.id, true).unwrap();
+    assert!(
+        a.add_planned_item_for_store(list.id, None, "x", 1.0, Unit::Kom, 1, &"k".repeat(81))
+            .is_err()
+    );
+
+    transfer(&a, &b);
+    let stores = |db: &Database| -> Vec<(String, String)> {
+        let mut items: Vec<_> = db
+            .list_shopping_lists()
+            .unwrap()
+            .remove(0)
+            .items
+            .into_iter()
+            .map(|i| (i.name, i.store_name))
+            .collect();
+        items.sort();
+        items
+    };
+    let expected = vec![
+        ("Kruh".to_owned(), String::new()),
+        ("Mlijeko".to_owned(), "Konzum".to_owned()),
+    ];
+    assert_eq!(stores(&a), expected);
+    assert_eq!(stores(&b), expected);
+
+    // An edit reaches the other device whole: quantity, unit, price and store.
+    a.update_planned_item(item.id, 2.5, Unit::L, 99, "Lidl")
+        .unwrap();
+    assert!(a.update_planned_item(item.id, 0.0, Unit::L, 99, "Lidl").is_err());
+    assert!(a.update_planned_item(item.id, 1.0, Unit::L, -1, "Lidl").is_err());
+    transfer(&a, &b);
+    for db in [&a, &b] {
+        let got = db
+            .list_shopping_lists()
+            .unwrap()
+            .remove(0)
+            .items
+            .into_iter()
+            .find(|i| i.name == "Mlijeko")
+            .unwrap();
+        assert_eq!(
+            (got.quantity, got.unit, got.estimated_price_cents, got.store_name.as_str(), got.checked),
+            (2.5, Unit::L, 99, "Lidl", true)
+        );
+    }
+    let expected = vec![
+        ("Kruh".to_owned(), String::new()),
+        ("Mlijeko".to_owned(), "Lidl".to_owned()),
+    ];
+
+    // Sharing copies the items into a new list; the copies keep their stores.
+    a.share_shopping_list(list.id).unwrap();
+    assert_eq!(stores(&a), expected);
+}
+
+#[test]
+fn item_version_written_before_stores_existed_reads_as_no_store() {
+    let old = r#"{"sync_id":"i","list_sync_id":"l","barcode":null,"name":"Kruh","qty_millis":1000,
+        "unit":"kom","estimated_price_cents":150,"checked":false,"updated_at":"2026-11-19T10:00:00Z","archived":false}"#;
+    let payload: crate::models::PlannedItemSyncPayload = serde_json::from_str(old).unwrap();
+    assert_eq!(payload.store_name, "");
+}
+
+#[test]
 fn ledger_failure_rolls_back_every_local_mutator() {
     let db = Database::open_in_memory().unwrap();
     let store = db.list_stores().unwrap().remove(0);

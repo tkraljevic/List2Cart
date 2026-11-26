@@ -208,8 +208,6 @@ export interface QuickFindState {
 export interface QuickFindContext {
   local: Product[];
   home: readonly HomeBranch[];
-  /** Chain of the list's own store, when it is one of the four. */
-  listChain: string | null;
   escape: Escape;
 }
 
@@ -231,11 +229,7 @@ export function archiveNote(results: readonly BranchSearch[], escape: Escape): s
 export function renderQuickFind(state: QuickFindState, ctx: QuickFindContext): string {
   const { escape } = ctx;
   if (state.query.trim().length < 2) return "";
-  const homeChains = ctx.home.map(h => h.chain);
   const local = ctx.local.length ? `<p class="qf-head">Tvoji artikli</p>${ctx.local.map(p => `<div class="qf-row"><span class="item-copy"><span class="item-title">${escape(p.name)}</span><span class="item-sub">${p.last_price_cents ? `zadnje: ${escape(p.last_store_name || "nepoznata trgovina")} ${escape(formatCents(p.last_price_cents))}` : "bez zabilježene cijene"}</span></span><button class="btn btn-outline qf-add" type="button" data-qf-local="${escape(p.barcode)}" aria-label="Dodaj ${escape(p.name)} na popis">+</button></div>`).join("")}` : "";
-  const buttons = ctx.home.length
-    ? `${ctx.listChain && homeChains.includes(ctx.listChain) ? `<button class="btn btn-outline" type="button" data-qf-search="${escape(ctx.listChain)}" ${state.busy ? "disabled" : ""}>${escape(chainSearchLabel(ctx.listChain))}</button>` : ""}<button class="btn btn-primary" type="button" data-qf-search="all" ${state.busy ? "disabled" : ""}>Najjeftinije u mojim trgovinama</button>`
-    : `<button class="btn btn-primary" type="button" data-qf-setup>Odaberi svoje poslovnice</button><span class="item-sub">Jednom odaberete poslovnice i tražite u svim cjenicima odjednom.</span>`;
   let results = "";
   if (state.busy) results = `<p class="item-sub" role="status">Tražim u cjenicima…</p>`;
   else if (state.error) results = `<p class="error-inline" role="alert">${escape(state.error)}</p>`;
@@ -248,8 +242,11 @@ export function renderQuickFind(state: QuickFindState, ctx: QuickFindContext): s
       + (failed.length ? `<p class="item-sub" role="status">Nije pretraženo: ${escape(failed.join("; "))}</p>` : "")
       + `<p class="item-sub">Cijene su iz javnih cjenika trgovaca i ne jamče da je proizvod na polici.${archiveNote(state.results, escape)}</p>`;
   }
-  return `<div class="quick-find" aria-label="Prijedlozi za ${escape(state.query)}">${local}
-    <p class="qf-head">Traži u cjenicima</p><div class="row-wrap qf-actions">${buttons}${ctx.home.length ? `<button class="text-button" type="button" data-qf-setup>Moje poslovnice</button>` : ""}</div>${results}</div>`;
+  // Prices are looked up by themselves while the user types; without saved branches there is nothing to look in.
+  const prices = ctx.home.length
+    ? `<div class="row space-between qf-actions"><p class="qf-head">Cijene u tvojim trgovinama</p><button class="text-button" type="button" data-qf-setup>Moje poslovnice</button></div>${results}`
+    : `<div class="row-wrap qf-actions"><button class="btn btn-outline" type="button" data-qf-setup>Odaberi svoje poslovnice</button><span class="item-sub">Odaberi ih jednom, pa se cijene traže same dok tipkaš.</span></div>`;
+  return `<div class="quick-find" aria-label="Prijedlozi za ${escape(state.query)}">${local}${prices}</div>`;
 }
 
 export interface BranchSetupState {

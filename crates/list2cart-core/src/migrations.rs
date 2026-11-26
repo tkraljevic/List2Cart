@@ -3,7 +3,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 7;
+pub const CURRENT_SCHEMA_VERSION: i64 = 8;
 
 // Fixed UUID namespace for deterministic v1 -> v2 backfill of legacy rows without sync_id.
 const MIGRATION_NS: Uuid = Uuid::from_u128(0x6c32632d_6d69_4772_8174_696f6e5f7632);
@@ -125,6 +125,17 @@ pub fn run_migrations(conn: &Connection) -> Result<(), String> {
             ",
         )
         .map_err(|e| format!("Greska migracije spremista sadrzaja: {e}"))?;
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+    if current_ver < 8 {
+        // The store an item's price holds for; empty when the item names none.
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        add_column_if_missing(&tx, "planned_items", "store_name", "TEXT NOT NULL DEFAULT ''")?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version,applied_at) VALUES(8,datetime('now'))",
+            [],
+        )
+        .map_err(|e| format!("Greska migracije trgovine uz stavku: {e}"))?;
         tx.commit().map_err(|e| e.to_string())?;
     }
     Ok(())

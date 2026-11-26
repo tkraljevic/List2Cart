@@ -440,6 +440,7 @@ fn snapshot_and_family_recovery_succeed_after_author_and_admin_revocations_and_s
                 checked: false,
                 updated_at: f.created.clone(),
                 archived: false,
+                store_name: String::new(),
             })
             .unwrap(),
         );
