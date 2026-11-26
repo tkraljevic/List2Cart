@@ -70,6 +70,8 @@ export interface PlannedItem {
   estimated_price_cents: number;
   checked: boolean;
   updated_at: string;
+  /** The store the estimated price holds for; empty when the item names none. */
+  store_name: string;
 }
 
 export interface ShoppingList {

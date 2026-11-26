@@ -1207,8 +1207,8 @@ impl Database {
         let now = Utc::now().to_rfc3339();
         for item in items {
             let id = Uuid::new_v4().to_string();
-            tx.execute("INSERT INTO planned_items(sync_id,list_id,list_sync_id,barcode,name,quantity,unit,estimated_price_cents,checked,updated_at)
-                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![id,list_id,list_sync_id,item.barcode,item.name,item.quantity,item.unit,item.price,item.checked,now]).map_err(sql_error)?;
+            tx.execute("INSERT INTO planned_items(sync_id,list_id,list_sync_id,barcode,name,quantity,unit,estimated_price_cents,checked,updated_at,store_name)
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![id,list_id,list_sync_id,item.barcode,item.name,item.quantity,item.unit,item.price,item.checked,now,item.store_name]).map_err(sql_error)?;
             self.record_snapshot(tx, "planned_items", &id)?;
         }
         self.touch_list(tx, list_id, &now)
@@ -1244,8 +1244,13 @@ impl Database {
         quantity: f64,
         unit: Unit,
         price: i64,
+        store_name: &str,
     ) -> Result<PlannedItem, String> {
         validate_quantity(quantity)?;
+        let store_name = store_name.trim();
+        if store_name.chars().count() > MAX_STORE_NAME_CHARS {
+            return Err("Naziv trgovine je predug".into());
+        }
         crate::calc::checked_line_total_cents(quantity, unit, price)?;
         if name.trim().is_empty() || price < 0 {
             return Err("Neispravna stavka popisa".into());
@@ -1263,8 +1268,8 @@ impl Database {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
         let barcode = barcode.map(str::trim).filter(|b| !b.is_empty());
-        tx.execute("INSERT INTO planned_items(sync_id,list_id,list_sync_id,barcode,name,quantity,unit,estimated_price_cents,checked,updated_at)
-            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,?9)",params![id,list_id,parent,barcode,name.trim(),quantity,unit.as_str(),price,now]).map_err(sql_error)?;
+        tx.execute("INSERT INTO planned_items(sync_id,list_id,list_sync_id,barcode,name,quantity,unit,estimated_price_cents,checked,updated_at,store_name)
+            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,?9,?10)",params![id,list_id,parent,barcode,name.trim(),quantity,unit.as_str(),price,now,store_name]).map_err(sql_error)?;
         let row_id = tx.last_insert_rowid();
         self.touch_list(&tx, list_id, &now)?;
         self.record_snapshot(&tx, "planned_items", &id)?;
@@ -1280,7 +1285,45 @@ impl Database {
             estimated_price_cents: price,
             checked: false,
             updated_at: now,
+            store_name: store_name.into(),
         })
+    }
+
+    /// Changes what an item says about itself; its name, list and bought mark stay.
+    pub(super) fn local_update_item(
+        &self,
+        item_id: i64,
+        quantity: f64,
+        unit: Unit,
+        price: i64,
+        store_name: &str,
+    ) -> Result<(), String> {
+        validate_quantity(quantity)?;
+        crate::calc::checked_line_total_cents(quantity, unit, price)?;
+        let store_name = store_name.trim();
+        if price < 0 || store_name.chars().count() > MAX_STORE_NAME_CHARS {
+            return Err("Neispravna stavka popisa".into());
+        }
+        let quantity = crate::models::millis_to_qty(qty_to_millis(quantity)?);
+        let tx = self.conn.unchecked_transaction().map_err(sql_error)?;
+        ensure_active(&tx, "planned_items", item_id)?;
+        let (id, list_id): (String, i64) = tx
+            .query_row(
+                "SELECT sync_id,list_id FROM planned_items WHERE id=?1",
+                [item_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(sql_error)?;
+        ensure_active(&tx, "shopping_lists", list_id)?;
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "UPDATE planned_items SET quantity=?1,unit=?2,estimated_price_cents=?3,store_name=?4,updated_at=?5 WHERE id=?6",
+            params![quantity, unit.as_str(), price, store_name, now, item_id],
+        )
+        .map_err(sql_error)?;
+        self.touch_list(&tx, list_id, &now)?;
+        self.record_snapshot(&tx, "planned_items", &id)?;
+        tx.commit().map_err(sql_error)
     }
 
     pub(super) fn local_toggle_item(&self, item_id: i64, checked: bool) -> Result<(), String> {
@@ -1500,6 +1543,9 @@ impl Database {
     }
 }
 
+/// Longest store name an item may carry; a guard against pasted text, not a rule of naming.
+const MAX_STORE_NAME_CHARS: usize = 80;
+
 fn validate_quantity(quantity: f64) -> Result<(), String> {
     let millis = qty_to_millis(quantity)?;
     if (crate::models::millis_to_qty(millis) - quantity).abs() > 0.0000001 {
@@ -1560,7 +1606,7 @@ fn snapshot(conn: &Connection, entity: &str, id: &str) -> Result<(String, bool),
             "SELECT json_object('sync_id',sl.sync_id,'name',sl.name,'store_sync_id',s.sync_id,'store_name',s.name,'updated_at',sl.updated_at,'archived',json(CASE sl.archived WHEN 0 THEN 'false' ELSE 'true' END)),sl.archived FROM shopping_lists sl LEFT JOIN stores s ON s.id=sl.store_id WHERE sl.sync_id=?1"
         }
         "planned_items" => {
-            "SELECT json_object('sync_id',pi.sync_id,'list_sync_id',sl.sync_id,'barcode',pi.barcode,'name',pi.name,'qty_millis',CAST(ROUND(pi.quantity*1000) AS INTEGER),'unit',pi.unit,'estimated_price_cents',pi.estimated_price_cents,'checked',json(CASE pi.checked WHEN 0 THEN 'false' ELSE 'true' END),'updated_at',pi.updated_at,'archived',json(CASE pi.archived WHEN 0 THEN 'false' ELSE 'true' END)),pi.archived FROM planned_items pi JOIN shopping_lists sl ON sl.id=pi.list_id WHERE pi.sync_id=?1"
+            "SELECT json_object('sync_id',pi.sync_id,'list_sync_id',sl.sync_id,'barcode',pi.barcode,'name',pi.name,'qty_millis',CAST(ROUND(pi.quantity*1000) AS INTEGER),'unit',pi.unit,'estimated_price_cents',pi.estimated_price_cents,'checked',json(CASE pi.checked WHEN 0 THEN 'false' ELSE 'true' END),'updated_at',pi.updated_at,'archived',json(CASE pi.archived WHEN 0 THEN 'false' ELSE 'true' END),'store_name',pi.store_name),pi.archived FROM planned_items pi JOIN shopping_lists sl ON sl.id=pi.list_id WHERE pi.sync_id=?1"
         }
         _ => return Err("Nepoznat entitet lokalnog zapisa".into()),
     };
@@ -1593,12 +1639,13 @@ struct ItemCopy {
     unit: String,
     price: i64,
     checked: bool,
+    store_name: String,
 }
 
 fn list_items_for_copy(conn: &Connection, list_id: i64) -> Result<Vec<ItemCopy>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT barcode,name,quantity,unit,estimated_price_cents,checked FROM planned_items
+            "SELECT barcode,name,quantity,unit,estimated_price_cents,checked,store_name FROM planned_items
              WHERE list_id=?1 AND archived=0 ORDER BY id",
         )
         .map_err(sql_error)?;
@@ -1611,6 +1658,7 @@ fn list_items_for_copy(conn: &Connection, list_id: i64) -> Result<Vec<ItemCopy>,
                 unit: r.get(3)?,
                 price: r.get(4)?,
                 checked: r.get(5)?,
+                store_name: r.get(6)?,
             })
         })
         .map_err(sql_error)?;

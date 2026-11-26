@@ -110,6 +110,9 @@ pub struct PlannedItem {
     pub estimated_price_cents: i64,
     pub checked: bool,
     pub updated_at: String,
+    /// The store the estimated price holds for; empty when the item names none.
+    #[serde(default)]
+    pub store_name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -292,6 +295,9 @@ pub struct PlannedItemSyncPayload {
     pub updated_at: String,
     #[serde(default)]
     pub archived: bool,
+    /// Absent in versions written before items had a store; read as none.
+    #[serde(default)]
+    pub store_name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

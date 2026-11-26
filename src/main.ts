@@ -65,6 +65,7 @@ import {
   syncLanPeerAt,
   syncPocketbase,
   togglePlannedItem,
+  updatePlannedItem,
   triggerLanSync,
   upsertProduct,
   verifyReceipt,
@@ -84,6 +85,9 @@ import { icon } from "./icons";
 import { renderNavigation, renderProductTabs } from "./ui/shell";
 import { editCartItem, renderCartEditor } from "./ui/commerce/cart-editor";
 import { renderListCards } from "./ui/commerce/lists";
+import { editPlannedItem, renderPlanEditor } from "./ui/commerce/plan-editor";
+import { NO_STORE_LABEL, cartLinesFor, countItems, groupByStore, isListDone, openListsFirst, renderPlanItems, storeChoices, storeForGroup, storeKey } from "./ui/commerce/list-items";
+import type { StoreGroup } from "./ui/commerce/list-items";
 import { createListWithRefresh, listCreationError } from "./ui/commerce/list-creation";
 import { CHAINS, chainForStoreName, chainName, formatOfferToast, matchLocalProducts, rankOffers, renderBranchSetup, renderQuickFind, suggestPicks } from "./ui/commerce/quick-find";
 import type { BranchSetupState, QuickFindState } from "./ui/commerce/quick-find";
@@ -101,6 +105,8 @@ const localPriceCsv = {bytes:[] as number[],inspection:null as CsvInspection|nul
 /** Suggestions under the list's add field: own products and today's price lists. */
 const quickFind: QuickFindState = { query: "", busy: false, error: "", results: null, searchedQuery: "" };
 let quickFindSeq = 0;
+let quickFindTimer: number | undefined;
+let quickFindRunning: Promise<unknown> = Promise.resolve();
 let homeBranches: HomeBranch[] = [];
 const branchSetup: BranchSetupState & { open: boolean } = { open: false, place: "", all: null, busy: false, error: "", picked: {} };
 import type {
@@ -108,6 +114,7 @@ import type {
   LedgerStats,
   NetworkMember,
   PeerRole,
+  PlannedItem,
   Product,
   ReceiptSummary,
   ShoppingList,
@@ -195,6 +202,8 @@ interface AppModel {
   draftPlanQty: string;
   draftPlanUnit: Unit;
   draftPlanPrice: string;
+  /** Store of the item typed in by hand; null until chosen, then the open list's own store. */
+  draftPlanStore: string | null;
   draftStoreName: string;
   draftStoreLoc: string;
   draftNetworkName: string | null;
@@ -278,6 +287,7 @@ const model: AppModel = {
   draftPlanQty: "1",
   draftPlanUnit: "kom",
   draftPlanPrice: "",
+  draftPlanStore: null,
   draftStoreName: "",
   draftStoreLoc: "",
   draftNetworkName: null,
@@ -322,6 +332,7 @@ const model: AppModel = {
 let pairingOperation = 0;
 let syncDetailsOpen = false;
 let editingCartItemId: string | null = null;
+let editingPlanItemId: number | null = null;
 
 let scannerDecodeTimer: number | null = null;
 let pairPollTimer: number | null = null;
@@ -411,7 +422,79 @@ function pageHeader(title: string, description: string, action = ""): string {
 }
 
 function currentList(): ShoppingList | undefined {
-  return model.lists.find(l => l.id === model.selectedListId) ?? model.lists[0];
+  // Without a choice, the first list that still has something to buy.
+  return model.lists.find(l => l.id === model.selectedListId) ?? openListsFirst(model.lists)[0];
+}
+
+/** The list item each cart line was made from, by cart line id; a saved receipt marks those items bought. */
+const cartOrigins = new Map<string, number>();
+
+/** Redraws the page where the user is; a plain render starts at the top. */
+function renderInPlace(): void {
+  const top = document.querySelector(".main-content")?.scrollTop ?? 0;
+  const pageTop = window.scrollY;
+  render();
+  const main = document.querySelector(".main-content");
+  if (main) main.scrollTop = top;
+  window.scrollTo(0, pageTop);
+}
+
+/** The names of lists that were open in `before` and are finished now. */
+function newlyFinished(before: readonly ShoppingList[]): string[] {
+  const wasDone = new Map(before.map(l => [l.id, isListDone(l.items)]));
+  return model.lists.filter(l => isListDone(l.items) && wasDone.get(l.id) === false).map(l => l.name);
+}
+
+const finishedNote = (names: readonly string[]) => names.map(name => ` Popis „${name}” je završen: sve je kupljeno.`).join("");
+
+/**
+ * Puts what is left to buy in one store (without a group, on the whole list) into
+ * the cart and opens the purchase for that store. One purchase is one store.
+ */
+async function startShopping(list: ShoppingList, group: StoreGroup | null): Promise<void> {
+  const current = activeStore();
+  if (group?.key && model.cart.length && current && storeKey(current.name) !== group.key) {
+    showToast(`U košarici su još artikli za trgovinu ${current.name}. Spremi taj račun ili isprazni košaricu pa kreni dalje.`);
+    return;
+  }
+  let store = group?.key ? storeForGroup(model.stores, group.key) : model.stores.find(s => s.id === list.store_id);
+  let added = "";
+  if (group?.key && !store) {
+    // A receipt needs one of the user's own stores; a chain known only from a price list is not one yet.
+    try {
+      store = await addStore(group.label, "", "#1768D1");
+      model.stores = await listStores();
+      added = ` Trgovina ${group.label} dodana je među tvoje trgovine.`;
+    } catch (error) {
+      showToast(`Trgovina ${group.label} nije dodana, pa kupnja nije otvorena: ${error}`);
+      return;
+    }
+  }
+  const inCart = new Set(model.cart.flatMap(line => cartOrigins.get(line.id) ?? []));
+  const lines = cartLinesFor(group ? group.items : list.items, inCart, () => crypto.randomUUID());
+  for (const line of lines) {
+    model.cart.push(line.item);
+    cartOrigins.set(line.item.id, line.plannedId);
+  }
+  if (store) model.selectedStoreId = store.id;
+  model.tab = "kosarica";
+  render();
+  showToast((lines.length ? `Dodano u košaricu: ${countItems(lines.length)}${group?.key && store ? ` za trgovinu ${store.name}` : ""}.` : "Ti su artikli već u košarici.") + added);
+}
+
+/**
+ * Marks the list items of a saved receipt bought. Returns how many were marked and
+ * how many could not be (removed meanwhile, or a list this device may no longer write).
+ */
+async function markBought(plannedIds: readonly number[]): Promise<{ marked: number; failed: number }> {
+  const open = new Set(model.lists.flatMap(l => l.items).filter(i => !i.checked).map(i => i.id));
+  let marked = 0, failed = 0;
+  for (const id of plannedIds) {
+    if (!open.has(id)) continue;
+    try { await togglePlannedItem(id, true); marked++; } catch { failed++; }
+  }
+  if (marked) model.lists = await listShoppingLists();
+  return { marked, failed };
 }
 
 function renderPregled(): string {
@@ -491,11 +574,9 @@ function canShareLists(): boolean {
 }
 
 function quickFindHtml(): string {
-  const list = currentList();
   return renderQuickFind(quickFind, {
     local: matchLocalProducts(model.products, quickFind.query),
     home: homeBranches,
-    listChain: list?.store_name ? retailerChain(list.store_name) : null,
     escape: escapeHtml,
   });
 }
@@ -509,23 +590,34 @@ function refreshQuickFind(): void {
 }
 
 function resetQuickFind(): void {
+  window.clearTimeout(quickFindTimer);
   quickFindSeq++;
   Object.assign(quickFind, { query: "", busy: false, error: "", results: null, searchedQuery: "" });
 }
 
-async function runQuickSearch(chains: string[] | null): Promise<void> {
+/** Looks the typed name up in the saved branches once the user stops typing. */
+function scheduleQuickSearch(): void {
+  window.clearTimeout(quickFindTimer);
+  if (!homeBranches.length || quickFind.query.trim().length < 2) return;
+  quickFindTimer = window.setTimeout(() => void runQuickSearch(), 600);
+}
+
+async function runQuickSearch(): Promise<void> {
   const query = quickFind.query.trim();
-  if (query.length < 2 || quickFind.busy) return;
+  if (query.length < 2) return;
   const seq = ++quickFindSeq;
   Object.assign(quickFind, { busy: true, error: "", results: null });
   refreshQuickFind();
+  // One search at a time, so a price list that is still downloading is not fetched twice.
+  const run = quickFindRunning.then(() => seq === quickFindSeq ? retailSearchHome(query, null) : null);
+  quickFindRunning = run.catch(() => null);
   try {
-    const results = await retailSearchHome(query, chains);
-    if (seq !== quickFindSeq) return;
+    const results = await run;
+    if (seq !== quickFindSeq || !results) return;
     Object.assign(quickFind, { results, searchedQuery: quickFind.query });
   } catch (error) {
     if (seq !== quickFindSeq) return;
-    quickFind.error = `Pretraga nije uspjela: ${error}`;
+    quickFind.error = `Cijene nisu dohvaćene: ${error}`;
   } finally {
     if (seq === quickFindSeq) {
       quickFind.busy = false;
@@ -534,11 +626,11 @@ async function runQuickSearch(chains: string[] | null): Promise<void> {
   }
 }
 
-async function addSuggestedItem(item: { barcode: string | null; name: string; unit: Unit; priceCents: number }, toast: string): Promise<void> {
+async function addSuggestedItem(item: { barcode: string | null; name: string; unit: Unit; priceCents: number; storeName: string }, toast: string): Promise<void> {
   const list = currentList();
   if (!list) return;
   try {
-    await addPlannedItem({ listId: list.id, barcode: item.barcode, name: item.name, quantity: 1, unit: item.unit, estimatedPriceCents: item.priceCents });
+    await addPlannedItem({ listId: list.id, barcode: item.barcode, name: item.name, quantity: 1, unit: item.unit, estimatedPriceCents: item.priceCents, storeName: item.storeName });
   } catch (error) {
     showToast(`Artikl nije dodan: ${error}`);
     return;
@@ -552,9 +644,6 @@ async function addSuggestedItem(item: { barcode: string | null; name: string; un
 }
 
 function bindQuickFind(): void {
-  document.querySelectorAll<HTMLButtonElement>("[data-qf-search]").forEach(button => {
-    button.onclick = () => void runQuickSearch(button.dataset.qfSearch === "all" ? null : [button.dataset.qfSearch!]);
-  });
   document.querySelectorAll<HTMLButtonElement>("[data-qf-setup]").forEach(button => {
     button.onclick = () => { branchSetup.open = true; render(); document.getElementById("branch-place")?.focus(); };
   });
@@ -563,14 +652,15 @@ function bindQuickFind(): void {
       const product = model.products.find(p => p.barcode === button.dataset.qfLocal);
       if (!product) return;
       const where = product.last_store_name ? ` · ${product.last_store_name} ${formatCents(product.last_price_cents)}` : "";
-      void addSuggestedItem({ barcode: product.barcode, name: product.name, unit: product.default_unit, priceCents: product.last_price_cents }, `Dodano: ${product.name}${where}`);
+      // The store is the one the remembered price comes from; without a price there is none to name.
+      void addSuggestedItem({ barcode: product.barcode, name: product.name, unit: product.default_unit, priceCents: product.last_price_cents, storeName: product.last_price_cents ? product.last_store_name : "" }, `Dodano: ${product.name}${where}`);
     };
   });
   document.querySelectorAll<HTMLButtonElement>("[data-qf-offer]").forEach(button => {
     button.onclick = () => {
       const offer = quickFind.results ? rankOffers(quickFind.results)[Number(button.dataset.qfOffer)] : undefined;
       if (!offer) return;
-      void addSuggestedItem({ barcode: offer.product.barcode, name: offer.product.name, unit: "kom", priceCents: offer.priceCents }, formatOfferToast(offer));
+      void addSuggestedItem({ barcode: offer.product.barcode, name: offer.product.name, unit: "kom", priceCents: offer.priceCents, storeName: chainName(offer.chain) }, formatOfferToast(offer));
     };
   });
 }
@@ -618,6 +708,7 @@ function bindBranchSetup(): void {
       Object.assign(branchSetup, { open: false, error: "", picked: {} });
       render();
       showToast(`Spremljeno: ${homeBranches.map(h => chainName(h.chain)).join(", ")}.`);
+      scheduleQuickSearch();
       document.getElementById("inp-plan-name")?.focus();
     } catch (error) {
       branchSetup.error = `Poslovnice nisu spremljene: ${error}`;
@@ -633,6 +724,26 @@ function bindBranchSetup(): void {
   });
 }
 
+/** The store a hand-typed item gets: the one chosen, else the open list's own store. */
+function planStore(list: ShoppingList | undefined): string {
+  return model.draftPlanStore ?? list?.store_name ?? "";
+}
+
+/** Stores offered for a list item, in a steady order; `current` is always among them. */
+function storeNamesWith(current: string): string[] {
+  return storeChoices([...model.stores.map(s => s.name), ...homeBranches.map(h => chainName(h.chain)), current], []);
+}
+
+/** Stores offered for a hand-typed item. */
+function planStoreChoices(list: ShoppingList | undefined): string[] {
+  return storeNamesWith(planStore(list));
+}
+
+/** The list item whose dialog is open. */
+function editingPlanItem(): PlannedItem | undefined {
+  return editingPlanItemId === null ? undefined : currentList()?.items.find(item => item.id === editingPlanItemId);
+}
+
 function renderPlaner(): string {
   const list = currentList();
   const items = list?.items ?? [];
@@ -641,7 +752,7 @@ function renderPlaner(): string {
   const lineTotal = (item: typeof items[number]) => calcLineCents(item.quantity, item.unit, item.estimated_price_cents);
   const total = items.reduce((sum, i) => sum + lineTotal(i), 0);
   const remainingTotal = remaining.reduce((sum, i) => sum + lineTotal(i), 0);
-  return `${pageHeader("Popisi", "Pripremite kupnju i označite kupljene artikle.", `<div class="header-actions">${model.lists.length ? `<select id="active-list-select" aria-label="Aktivni popis">${model.lists.map(l => `<option value="${l.id}" ${l.id === list?.id ? "selected" : ""}>${escapeHtml(l.name)}</option>`).join("")}</select>` : ""}<button class="btn btn-outline" id="btn-new-list" aria-expanded="${model.newListOpen}" ${model.newListBusy ? "disabled" : ""}>${icon("plus")} Novi popis</button></div>`)}
+  return `${pageHeader("Popisi", "Pripremite kupnju i označite kupljene artikle.", `<div class="header-actions"><button class="btn btn-outline" id="btn-new-list" aria-expanded="${model.newListOpen}" ${model.newListBusy ? "disabled" : ""}>${icon("plus")} Novi popis</button></div>`)}
     ${renderListCards(model.lists, list?.id, escapeHtml)}
     ${model.newListOpen ? `<section class="card no-print" aria-label="Novi popis" aria-busy="${model.newListBusy}"><h2>Novi popis za kupnju</h2><form id="new-list-form" class="row-wrap">
       <label class="field grow">Naziv popisa<input id="inp-new-list" value="${escapeHtml(model.draftNewList)}" placeholder="Npr. Tjedna nabavka" required ${model.newListBusy ? "disabled" : ""} /></label>
@@ -651,22 +762,24 @@ function renderPlaner(): string {
       ${model.newListError ? `<p class="error-inline" role="alert">${escapeHtml(model.newListError)}</p>` : ""}</section>` : ""}
     ${list ? `<section class="card plan-add no-print"><div class="row"><input id="inp-plan-name" aria-label="Artikl za popis" value="${escapeHtml(model.draftPlanName)}" placeholder="Dodaj artikl na popis… (npr. linolada)" autocomplete="off" /><button class="btn btn-primary" id="btn-add-planned">Dodaj</button></div>
       <div id="quick-find-slot" aria-live="polite">${quickFindHtml()}</div>
-      <details class="plan-details" ${model.draftPlanPrice || model.draftPlanQty !== "1" || model.draftPlanUnit !== "kom" ? "open" : ""}><summary>Količina i procjena cijene</summary><div class="row-wrap">
+      <details class="plan-details" ${model.draftPlanPrice || model.draftPlanQty !== "1" || model.draftPlanUnit !== "kom" || model.draftPlanStore !== null ? "open" : ""}><summary>Količina, cijena i trgovina</summary><div class="row-wrap">
         <label class="field grow">Količina<input id="inp-plan-qty" type="number" min="0.001" step="0.001" value="${escapeHtml(model.draftPlanQty)}" /></label>
         <label class="field grow">Jedinica<select id="inp-plan-unit">${unitOptions(model.draftPlanUnit)}</select></label>
         <label class="field grow">Cijena (€)<input id="inp-plan-price" inputmode="decimal" value="${escapeHtml(model.draftPlanPrice)}" placeholder="0,00" /></label>
+        <label class="field grow">Trgovina<select id="inp-plan-store"><option value="">${NO_STORE_LABEL}</option>${planStoreChoices(list).map(name => `<option value="${escapeHtml(name)}" ${storeKey(name) === storeKey(planStore(list)) ? "selected" : ""}>${escapeHtml(name)}</option>`).join("")}</select></label>
       </div></details></section>
       ${branchSetup.open ? renderBranchSetup(branchSetup, homeBranches, escapeHtml) : ""}
-      <section class="card plan-progress"><div class="row space-between"><span class="item-sub">${checked} od ${items.length} kupljeno</span><strong class="item-price">${escapeHtml(formatCents(total))}</strong></div><div class="progress-track" role="progressbar" aria-label="Kupljeni artikli" aria-valuemin="0" aria-valuemax="${Math.max(items.length, 1)}" aria-valuenow="${checked}"><div class="progress-fill" style="width:${items.length ? checked / items.length * 100 : 0}%"></div></div></section>
+      <section class="card plan-progress"><div class="row space-between plan-title"><h2>${escapeHtml(list.name)}</h2>${(!list.shared || canShareLists()) && model.confirmDeleteListId !== list.id ? `<button class="text-button btn-danger-ghost no-print" id="btn-delete-list">Obriši popis</button>` : ""}</div>
+      ${model.confirmDeleteListId === list.id ? `<div class="delete-confirm" id="delete-list-confirm" role="alert"><p>Sigurno obrisati „${escapeHtml(list.name)}”?${list.shared ? " Nestat će i svim članovima obitelji." : ""}</p><div class="row-wrap"><button class="btn btn-danger" id="btn-delete-list-confirm">Obriši popis</button><button class="btn btn-outline" id="btn-delete-list-cancel">Odustani</button></div></div>` : ""}
+      <div class="row space-between"><span class="item-sub">${isListDone(items) ? "Sve je kupljeno · popis je završen" : `${checked} od ${items.length} kupljeno`}</span><strong class="item-price">${escapeHtml(formatCents(total))}</strong></div><div class="progress-track" role="progressbar" aria-label="Kupljeni artikli" aria-valuemin="0" aria-valuemax="${Math.max(items.length, 1)}" aria-valuenow="${checked}"><div class="progress-fill" style="width:${items.length ? checked / items.length * 100 : 0}%"></div></div></section>
       <div class="plan-layout"><section class="card plan-items" aria-label="Stavke popisa ${escapeHtml(list.name)}">
-        ${items.length ? items.map(item => `<div class="plan-row ${item.checked ? "is-checked" : ""}"><label class="row grow"><input type="checkbox" data-toggle-plan="${item.id}" ${item.checked ? "checked" : ""} /><span class="item-copy"><span class="item-title">${escapeHtml(item.name)}</span><span class="item-sub">${formatQuantity(item.quantity)} ${item.unit === "l" ? "L" : item.unit}</span></span></label><span class="item-price">${escapeHtml(formatCents(lineTotal(item)))}</span><button class="icon-button btn-danger-ghost no-print" type="button" data-remove-plan="${escapeHtml(item.sync_id)}" aria-label="Ukloni ${escapeHtml(item.name)}">${icon("close")}</button></div>`).join("") : '<div class="empty-state"><h2>Što trebate kupiti?</h2><p>Dodajte prvi artikl na ovaj popis.</p></div>'}
+        ${items.length ? renderPlanItems(items, escapeHtml, icon("close")) : '<div class="empty-state"><h2>Što trebate kupiti?</h2><p>Dodajte prvi artikl na ovaj popis.</p></div>'}
       </section><section class="card plan-summary"><div class="row space-between"><span class="item-sub">Preostalo · ${remaining.length} artikala</span><strong class="checkout-total">${escapeHtml(formatCents(remainingTotal))}</strong></div>
-        <button class="btn btn-primary" id="btn-transfer-cart" ${remaining.length ? "" : "disabled"}>Kreni u kupnju</button><p class="item-sub">Preostali artikli dodaju se u košaricu s unesenim procjenama cijena.</p><button class="text-button" data-goto="cijene">Usporedi cijene popisa →</button><button class="text-button no-print" data-toggle-retail>Pronađi artikl u cjeniku</button>
+        ${groupByStore(items).some(g => g.key)
+          ? `<p class="item-sub">„Kupujem ovdje” stavlja u košaricu artikle te trgovine. Spremljen račun ih označi kupljenima.</p>`
+          : `<button class="btn btn-primary" id="btn-transfer-cart" ${remaining.length ? "" : "disabled"}>Kreni u kupnju</button><p class="item-sub">Preostali artikli idu u košaricu. Spremljen račun ih označi kupljenima.</p>`}<button class="text-button" data-goto="cijene">Usporedi cijene popisa →</button>
         <button class="text-button no-print" id="btn-export-list" ${items.length ? "" : "disabled"}>Izvezi u Excel</button>
         ${canShareLists() ? `<button class="text-button no-print" id="btn-toggle-shared" ${model.shareBusy ? "disabled" : ""}>${list.shared ? "Prestani dijeliti" : "Podijeli s obitelji"}</button><p class="item-sub">${list.shared ? "Popis vide i uređuju svi članovi obitelji. Ako prestaneš dijeliti, vraća se među tvoje privatne popise sa svim artiklima." : "Popis će vidjeti i uređivati svi članovi obitelji."}</p>` : ""}
-        ${!list.shared || canShareLists() ? (model.confirmDeleteListId === list.id
-          ? `<div class="delete-confirm" id="delete-list-confirm" role="alert"><p>Sigurno obrisati „${escapeHtml(list.name)}”?${list.shared ? " Nestat će i svim članovima obitelji." : ""}</p><div class="row-wrap"><button class="btn btn-danger" id="btn-delete-list-confirm">Obriši popis</button><button class="btn btn-outline" id="btn-delete-list-cancel">Odustani</button></div></div>`
-          : `<button class="text-button btn-danger-ghost no-print" id="btn-delete-list">Obriši popis</button>`) : ""}
       </section></div>` : `<section class="card empty-state">${icon("planer")}<h2>Vaš prvi popis za kupnju</h2><p>Odaberite Novi popis i zapišite što trebate.</p></section>`}`;
 }
 
@@ -1038,6 +1151,7 @@ function bindRetailSearch():void {
         showToast("Najprije kreiraj popis za odabranu trgovinu u Planeru.");return;
       }
       model.draftPlanName=product.name;model.draftPlanPrice=(product.price_cents/100).toFixed(2);model.draftPlanQty="1";model.draftPlanUnit="kom";
+      model.draftPlanStore=model.stores.find(s=>s.id===retail.storeId)?.name??model.draftPlanStore;
       retail.results=null;model.retailOpen=false;model.tab="planer";render();
       document.getElementById("inp-plan-name")?.focus();
       showToast(`Pripremljeno za popis ${list.name}. Provjeri jedinicu i količinu pa dodaj.`);return;
@@ -1124,6 +1238,7 @@ function render(): void {
       </main>
     </div>
     ${editingCartItemId && model.cart.find(item => item.id === editingCartItemId) ? renderCartEditor(model.cart.find(item => item.id === editingCartItemId)!, escapeHtml) : ""}
+    ${model.tab === "planer" && editingPlanItem() ? renderPlanEditor(editingPlanItem()!, storeNamesWith(editingPlanItem()!.store_name), escapeHtml) : ""}
     ${renderReceiptDialog()}
     ${renderPairingDialog()}
     ${renderMemberDialog()}
@@ -1252,6 +1367,7 @@ function bindEvents(): void {
       const id = Number(button.dataset.openList);
       if (!model.lists.some(list => list.id === id)) return;
       model.selectedListId = id;
+      model.draftPlanStore = null;
       render();
     };
   });
@@ -1646,6 +1762,7 @@ function bindEvents(): void {
     btn.onclick = () => {
       const id = btn.dataset.removeCart;
       model.cart = model.cart.filter((i) => i.id !== id);
+      if (id) cartOrigins.delete(id);
       render();
     };
   });
@@ -1684,13 +1801,26 @@ function bindEvents(): void {
         model.receipts.unshift(saved);
         model.products = await listProducts();
         const ver = await verifyReceipt(saved.cart_total_cents, saved.receipt_total_cents);
+        const fromLists = model.cart.flatMap(line => cartOrigins.get(line.id) ?? []);
         model.cart = [];
+        cartOrigins.clear();
         model.receiptTotalInput = "";
+        // The receipt is saved; marking the list is a second step that must not undo it.
+        const listsBefore = model.lists;
+        let listNote = "";
+        try {
+          const { marked, failed } = await markBought(fromLists);
+          if (marked) listNote += ` Na popisu je označeno kupljenim: ${countItems(marked)}.`;
+          if (failed) listNote += ` ${countItems(failed)} nije označeno; označi ih na popisu.`;
+          listNote += finishedNote(newlyFinished(listsBefore));
+        } catch (error) {
+          listNote = ` Popis nije osvježen: ${error}`;
+        }
         render();
         showToast(
-          ver.is_matched
+          (ver.is_matched
             ? "Račun spremljen — uneseni iznosi se podudaraju."
-            : "Račun spremljen s razlikom unesenih iznosa.",
+            : "Račun spremljen s razlikom unesenih iznosa.") + listNote,
         );
       } catch (e) {
         showToast(`Greška spremanja: ${e}`);
@@ -1819,13 +1949,6 @@ function bindEvents(): void {
     };
   }
 
-  const activeListSelect = document.getElementById("active-list-select") as HTMLSelectElement | null;
-  if (activeListSelect) {
-    activeListSelect.onchange = () => {
-      model.selectedListId = Number(activeListSelect.value);
-      render();
-    };
-  }
 
   const btnNewList = document.getElementById("btn-new-list");
   if (btnNewList) {
@@ -1961,6 +2084,7 @@ function bindEvents(): void {
       if (quickFind.query !== inpPlanName.value) {
         quickFindSeq++;
         Object.assign(quickFind, { query: inpPlanName.value, busy: false, error: "" });
+        scheduleQuickSearch();
         refreshQuickFind();
       }
     };
@@ -1991,6 +2115,12 @@ function bindEvents(): void {
       model.draftPlanPrice = inpPlanPrice.value;
     };
   }
+  const inpPlanStore = document.getElementById("inp-plan-store") as HTMLSelectElement | null;
+  if (inpPlanStore) {
+    inpPlanStore.onchange = () => {
+      model.draftPlanStore = inpPlanStore.value;
+    };
+  }
 
   const btnAddPlanned = document.getElementById("btn-add-planned");
   const activePlanList = currentList();
@@ -2007,6 +2137,7 @@ function bindEvents(): void {
         quantity: qty,
         unit,
         estimatedPriceCents: priceCents,
+        storeName: inpPlanStore?.value ?? planStore(activePlanList),
       });
       model.draftPlanName = "";
       model.draftPlanQty = "1";
@@ -2021,11 +2152,42 @@ function bindEvents(): void {
 
   document.querySelectorAll<HTMLInputElement>("[data-toggle-plan]").forEach((chk) => {
     chk.onchange = async () => {
+      const before = model.lists;
       await togglePlannedItem(Number(chk.dataset.togglePlan), chk.checked);
       model.lists = await listShoppingLists();
-      render();
+      renderInPlace();
+      const finished = newlyFinished(before);
+      if (finished.length) showToast(finishedNote(finished).trim());
     };
   });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-edit-plan]").forEach(button => {
+    button.onclick = () => {
+      editingPlanItemId = Number(button.dataset.editPlan);
+      renderInPlace();
+      document.getElementById("plan-edit-quantity")?.focus();
+    };
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-cancel-plan-edit]").forEach(button => {
+    button.onclick = () => { editingPlanItemId = null; renderInPlace(); };
+  });
+  const planEditForm = document.getElementById("plan-edit-form") as HTMLFormElement | null;
+  const planEditItem = editingPlanItem();
+  if (planEditForm && planEditItem) planEditForm.onsubmit = async event => {
+    event.preventDefault();
+    const value = (id: string) => (document.getElementById(id) as HTMLInputElement | HTMLSelectElement).value;
+    const fail = (message: string) => { document.getElementById("plan-edit-error")!.textContent = message; };
+    const result = editPlannedItem(planEditItem, { quantity: value("plan-edit-quantity"), unit: value("plan-edit-unit") as Unit, price: value("plan-edit-price"), store: value("plan-edit-store") });
+    if (!result.ok) return fail(result.error);
+    try {
+      await updatePlannedItem({ itemId: planEditItem.id, quantity: result.quantity, unit: result.unit, estimatedPriceCents: result.priceCents, storeName: result.storeName });
+    } catch (error) {
+      return fail(`Izmjena nije spremljena: ${error}`);
+    }
+    editingPlanItemId = null;
+    model.lists = await listShoppingLists();
+    renderInPlace();
+  };
 
   document.querySelectorAll<HTMLButtonElement>("[data-remove-plan]").forEach((btn) => {
     btn.onclick = async () => {
@@ -2033,35 +2195,21 @@ function bindEvents(): void {
       if (!syncId) return;
       await removePlannedItem(syncId);
       model.lists = await listShoppingLists();
-      render();
+      renderInPlace();
     };
   });
 
   const btnTransferCart = document.getElementById("btn-transfer-cart");
   if (btnTransferCart && activePlanList) {
-    btnTransferCart.onclick = () => {
-      const list = activePlanList;
-      for (const item of list.items) {
-        if (!item.checked) {
-          model.cart.push({
-            id: crypto.randomUUID(),
-            barcode: item.barcode ?? "",
-            name: item.name,
-            quantity: item.quantity,
-            unit: item.unit,
-            unit_price_cents: item.estimated_price_cents,
-            total_cents: calcLineCents(item.quantity, item.unit, item.estimated_price_cents),
-            image_data_url: null,
-          });
-        }
-      }
-      if (list.store_id) {
-        model.selectedStoreId = list.store_id;
-      }
-      model.tab = "kosarica";
-      render();
-      showToast(`Prebačene stavke s popisa "${list.name}" u košaricu!`);
-    };
+    btnTransferCart.onclick = () => void startShopping(activePlanList, null);
+  }
+  if (activePlanList) {
+    document.querySelectorAll<HTMLButtonElement>("[data-shop-group]").forEach(button => {
+      button.onclick = () => {
+        const group = groupByStore(activePlanList.items).find(g => g.key === button.dataset.shopGroup);
+        if (group) void startShopping(activePlanList, group);
+      };
+    });
   }
 
   const receiptSearchInp = document.getElementById("receipt-search") as HTMLInputElement | null;

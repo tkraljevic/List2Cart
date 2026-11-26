@@ -609,6 +609,30 @@ impl Database {
         unit: Unit,
         estimated_price_cents: i64,
     ) -> Result<PlannedItem, String> {
+        self.add_planned_item_for_store(
+            list_id,
+            barcode,
+            name,
+            quantity,
+            unit,
+            estimated_price_cents,
+            "",
+        )
+    }
+
+    /// Adds an item together with the store its price holds for, so the list can
+    /// say what to buy where. An empty `store_name` names no store.
+    #[allow(clippy::too_many_arguments)] // One planned item, field by field.
+    pub fn add_planned_item_for_store(
+        &self,
+        list_id: i64,
+        barcode: Option<&str>,
+        name: &str,
+        quantity: f64,
+        unit: Unit,
+        estimated_price_cents: i64,
+        store_name: &str,
+    ) -> Result<PlannedItem, String> {
         self.local_add_item(
             list_id,
             barcode,
@@ -616,7 +640,20 @@ impl Database {
             quantity,
             unit,
             estimated_price_cents,
+            store_name,
         )
+    }
+
+    /// Changes an item's quantity, unit, estimated price and store.
+    pub fn update_planned_item(
+        &self,
+        item_id: i64,
+        quantity: f64,
+        unit: Unit,
+        estimated_price_cents: i64,
+        store_name: &str,
+    ) -> Result<(), String> {
+        self.local_update_item(item_id, quantity, unit, estimated_price_cents, store_name)
     }
 
     pub fn toggle_planned_item(&self, item_id: i64, checked: bool) -> Result<(), String> {
@@ -675,7 +712,7 @@ impl Database {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, sync_id, list_id, barcode, name, quantity, unit, estimated_price_cents, checked, updated_at
+                "SELECT id, sync_id, list_id, barcode, name, quantity, unit, estimated_price_cents, checked, updated_at, store_name
                  FROM planned_items WHERE list_id = ?1 AND archived = 0 ORDER BY checked ASC, id ASC",
             )
             .map_err(|e| format!("Greska upita stavki popisa: {e}"))?;
@@ -695,6 +732,7 @@ impl Database {
                     estimated_price_cents: row.get(7)?,
                     checked: chk != 0,
                     updated_at: row.get(9)?,
+                    store_name: row.get(10)?,
                 })
             })
             .map_err(|e| format!("Greska citanja stavki popisa: {e}"))?;
@@ -1163,8 +1201,8 @@ impl Database {
                             item.updated_at.clone()
                         };
                         tx.execute(
-                            "INSERT INTO planned_items (sync_id, list_id, barcode, name, quantity, unit, estimated_price_cents, checked, updated_at)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                            "INSERT INTO planned_items (sync_id, list_id, barcode, name, quantity, unit, estimated_price_cents, checked, updated_at, store_name)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                             params![
                                 item_sync_id,
                                 list_id,
@@ -1174,7 +1212,8 @@ impl Database {
                                 item.unit.as_str(),
                                 item.estimated_price_cents,
                                 i32::from(item.checked),
-                                item_updated
+                                item_updated,
+                                item.store_name.trim()
                             ],
                         )
                         .map_err(|e| format!("Greska uvoza stavke popisa: {e}"))?;
@@ -1218,8 +1257,8 @@ impl Database {
                                     item.sync_id.trim().to_owned()
                                 };
                                 tx.execute(
-                                    "INSERT INTO planned_items (sync_id, list_id, barcode, name, quantity, unit, estimated_price_cents, checked, updated_at)
-                                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                    "INSERT INTO planned_items (sync_id, list_id, barcode, name, quantity, unit, estimated_price_cents, checked, updated_at, store_name)
+                                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                                     params![
                                         item_sync_id,
                                         list_id,
@@ -1229,7 +1268,8 @@ impl Database {
                                         item.unit.as_str(),
                                         item.estimated_price_cents,
                                         i32::from(item.checked),
-                                        item_updated
+                                        item_updated,
+                                        item.store_name.trim()
                                     ],
                                 )
                                 .map_err(|e| format!("Greska dodavanja nove stavke u postojeci popis: {e}"))?;
@@ -1240,7 +1280,7 @@ impl Database {
                             {
                                 tx.execute(
                                     "UPDATE planned_items
-                                     SET barcode = ?1, name = ?2, quantity = ?3, unit = ?4, estimated_price_cents = ?5, checked = ?6, updated_at = ?7
+                                     SET barcode = ?1, name = ?2, quantity = ?3, unit = ?4, estimated_price_cents = ?5, checked = ?6, updated_at = ?7, store_name = ?9
                                      WHERE id = ?8",
                                     params![
                                         item.barcode.as_deref(),
@@ -1250,7 +1290,8 @@ impl Database {
                                         item.estimated_price_cents,
                                         i32::from(item.checked),
                                         item_updated,
-                                        local_item_id
+                                        local_item_id,
+                                        item.store_name.trim()
                                     ],
                                 )
                                 .map_err(|e| format!("Greska azuriranja stavke popisa pri uvozu: {e}"))?;

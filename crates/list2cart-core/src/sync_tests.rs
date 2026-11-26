@@ -126,6 +126,7 @@ impl Fixture {
                 checked,
                 updated_at: self.created.clone(),
                 archived: false,
+                store_name: String::new(),
             })
             .unwrap(),
         )

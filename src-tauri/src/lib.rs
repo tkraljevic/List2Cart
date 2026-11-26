@@ -443,6 +443,7 @@ fn create_shopping_list(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // One planned item, field by field.
 fn add_planned_item(
     state: State<'_, AppState>,
     list_id: i64,
@@ -451,16 +452,43 @@ fn add_planned_item(
     quantity: f64,
     unit: Unit,
     estimated_price_cents: i64,
+    store_name: Option<String>,
 ) -> Result<PlannedItem, String> {
     let res = {
         let db = state.db.lock().map_err(|_| "Greska zakljucavanja baze")?;
-        db.add_planned_item(
+        db.add_planned_item_for_store(
             list_id,
             barcode.as_deref(),
             &name,
             quantity,
             unit,
             estimated_price_cents,
+            store_name.as_deref().unwrap_or(""),
+        )
+    };
+    if res.is_ok() {
+        state.notify_lan_change();
+    }
+    res
+}
+
+#[tauri::command]
+fn update_planned_item(
+    state: State<'_, AppState>,
+    item_id: i64,
+    quantity: f64,
+    unit: Unit,
+    estimated_price_cents: i64,
+    store_name: Option<String>,
+) -> Result<(), String> {
+    let res = {
+        let db = state.db.lock().map_err(|_| "Greska zakljucavanja baze")?;
+        db.update_planned_item(
+            item_id,
+            quantity,
+            unit,
+            estimated_price_cents,
+            store_name.as_deref().unwrap_or(""),
         )
     };
     if res.is_ok() {
@@ -1094,6 +1122,7 @@ pub fn run() {
             delete_shopping_list,
             add_planned_item,
             toggle_planned_item,
+            update_planned_item,
             remove_planned_item,
             lookup_barcode_online,
             save_pocketbase_url,
