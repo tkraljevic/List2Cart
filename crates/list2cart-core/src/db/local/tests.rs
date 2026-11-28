@@ -1840,8 +1840,14 @@ fn item_keeps_its_store_through_later_edits_sharing_and_replication() {
     // An edit reaches the other device whole: quantity, unit, price and store.
     a.update_planned_item(item.id, 2.5, Unit::L, 99, "Lidl")
         .unwrap();
-    assert!(a.update_planned_item(item.id, 0.0, Unit::L, 99, "Lidl").is_err());
-    assert!(a.update_planned_item(item.id, 1.0, Unit::L, -1, "Lidl").is_err());
+    assert!(
+        a.update_planned_item(item.id, 0.0, Unit::L, 99, "Lidl")
+            .is_err()
+    );
+    assert!(
+        a.update_planned_item(item.id, 1.0, Unit::L, -1, "Lidl")
+            .is_err()
+    );
     transfer(&a, &b);
     for db in [&a, &b] {
         let got = db
@@ -1853,7 +1859,13 @@ fn item_keeps_its_store_through_later_edits_sharing_and_replication() {
             .find(|i| i.name == "Mlijeko")
             .unwrap();
         assert_eq!(
-            (got.quantity, got.unit, got.estimated_price_cents, got.store_name.as_str(), got.checked),
+            (
+                got.quantity,
+                got.unit,
+                got.estimated_price_cents,
+                got.store_name.as_str(),
+                got.checked
+            ),
             (2.5, Unit::L, 99, "Lidl", true)
         );
     }
