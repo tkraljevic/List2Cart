@@ -685,10 +685,7 @@ fn sign_list_grant(
             permission: ListPermission::Write,
             issued_by: public_key_to_base64(ctx.device_key.verifying_key().as_bytes()),
             issued_at: validity.issued_at,
-            expires_at: validity
-                .expires_at()
-                .and_then(crate::acl_types::own_expires_at)
-                .map_err(|e| e.to_string())?,
+            expires_at: crate::acl_types::issued_expiry(validity).map_err(|e| e.to_string())?,
             signature: String::new(),
             admitter: Some(ovlast.clone()),
         };
@@ -1530,12 +1527,13 @@ impl PairingController {
             });
         }
 
+        // A `null` payload arrives as `Some(null)`, as in Go; it carries no pack either.
         let received: Option<WelcomePack> = match finish_res.payload {
-            Some(val) => Some(
-                serde_json::from_value(val)
+            Some(val) if !val.is_null() => Some(
+                serde_json::from_slice(val.as_bytes())
                     .map_err(|e| format!("Paket dobrodoslice se ne moze procitati: {e}"))?,
             ),
-            None => None,
+            _ => None,
         };
 
         let mut db = db_mutex
@@ -1754,6 +1752,62 @@ mod cancellation_tests {
         assert_eq!(
             peers.right_db.lock().unwrap().list_members().unwrap().len(),
             1
+        );
+    }
+}
+
+#[cfg(test)]
+mod expiry_tests {
+    use super::*;
+    use crate::db::Database;
+    use crate::models::ControlPayload;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use ed25519_dalek::Signer;
+    use syncnet::trust::Expiry;
+
+    /// syncnet writes an ovlast or membership with no expiry as Go's zero time. The
+    /// database keeps 0 for it, and the queries that take 0 as no expiry find it.
+    #[test]
+    fn membership_without_expiry_stays_active_in_the_database() {
+        let db = Database::open_in_memory().unwrap();
+        let conn = db.test_connection();
+        let root = SigningKey::from_bytes(&[151; 32]);
+        let network = NetworkKey::from_signing_key("expiry test", root.clone());
+        let device = SigningKey::from_bytes(&[152; 32]);
+        let device_b64 = public_key_to_base64(device.verifying_key().as_bytes());
+        let now = chrono::Utc::now().timestamp();
+        let mut membership = Membership {
+            network: network.public_b64(),
+            device_id: "phone".into(),
+            device_key: device_b64.clone(),
+            issued_by: "root".into(),
+            issued_at: now - 10,
+            issued_at_nanos: 0,
+            expires_at: Expiry::NEVER,
+            signature: String::new(),
+            admitter: None,
+        };
+        membership.signature = STANDARD.encode(root.sign(&membership.signed_bytes()).to_bytes());
+        crate::apply::store_control_record(
+            conn,
+            &network.public,
+            &ControlPayload::Membership(membership),
+            now,
+        )
+        .unwrap();
+        let stored: i64 = conn
+            .query_row(
+                "SELECT expires_at FROM sync_trust_records WHERE kind='membership' AND subject_key=?1",
+                [&device_b64],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, 0);
+        let far = now + 20 * 365 * 24 * 3600;
+        assert!(
+            load_active_membership(conn, &network.public, &device_b64, far)
+                .unwrap()
+                .is_some()
         );
     }
 }

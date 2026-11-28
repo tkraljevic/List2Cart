@@ -73,7 +73,9 @@ pub(super) fn revocation(
             target_id: target.into(),
             public_key: verifying_key_to_base64(&key.verifying_key()),
             issued_at: f.now,
+            issued_at_nanos: 0,
             revoked_at: f.now,
+            revoked_at_nanos: 0,
             revoked_by: "root".into(),
             signer_key: String::new(),
             signature: String::new(),
@@ -330,7 +332,7 @@ fn expired_delegation_proves_historical_control_but_not_new_issuance() {
         permission: ListPermission::Write,
         issued_by: "admin".into(),
         issued_at: old.now,
-        expires_at: old.now + 20,
+        expires_at: syncnet::trust::Expiry::from_wire_unix(old.now + 20),
         signature: String::new(),
         admitter: Some(authority.clone()),
     };
@@ -362,7 +364,7 @@ fn expired_delegation_proves_historical_control_but_not_new_issuance() {
     assert_eq!(report.applied_versions, 4);
     permission.grant_id = "too-late".into();
     permission.issued_at = f.now;
-    permission.expires_at = f.now + 20;
+    permission.expires_at = syncnet::trust::Expiry::from_wire_unix(f.now + 20);
     permission.signature = STANDARD.encode(admin.sign(&permission.signed_bytes()).to_bytes());
     assert!(
         store_control_record(
@@ -625,7 +627,7 @@ fn superseded_admin_authority_cannot_issue_new_certificates_via_old_embedded_pro
         permission: ListPermission::Write,
         issued_by: "admin".into(),
         issued_at: f.now - 5,
-        expires_at: f.now + 100,
+        expires_at: syncnet::trust::Expiry::from_wire_unix(f.now + 100),
         signature: String::new(),
         admitter: Some(old.clone()),
     };
@@ -749,7 +751,7 @@ fn revoking_admin_device_key_closes_delegated_read_access_even_with_stale_flags(
         permission: ListPermission::Read,
         issued_by: "admin".into(),
         issued_at: f.now - 40,
-        expires_at: f.now + 200,
+        expires_at: syncnet::trust::Expiry::from_wire_unix(f.now + 200),
         signature: String::new(),
         admitter: Some(authority.clone()),
     };
@@ -803,7 +805,7 @@ fn revoking_admin_device_key_closes_delegated_read_access_even_with_stale_flags(
     )
     .unwrap();
     // Simulate a cache written before that administrator was revoked.
-    conn.execute("INSERT INTO sync_trust_records(record_id,kind,subject_key,target_id,permission,issued_at,expires_at,revoked,raw_json) VALUES(?1,'membership',?2,'family-principal','own_device',?3,?4,0,?5)",params![format!("membership:{}",delegated_member.device_key),delegated_member.device_key,delegated_member.issued_at,crate::acl::stored_expiry(delegated_member.expires_at),serde_json::to_string(&ControlPayload::Membership(delegated_member.clone())).unwrap()]).unwrap();
+    conn.execute("INSERT INTO sync_trust_records(record_id,kind,subject_key,target_id,permission,issued_at,expires_at,revoked,raw_json) VALUES(?1,'membership',?2,'family-principal','own_device',?3,?4,0,?5)",params![format!("membership:{}",delegated_member.device_key),delegated_member.device_key,delegated_member.issued_at,crate::acl_types::own_expiry::number(delegated_member.expires_at),serde_json::to_string(&ControlPayload::Membership(delegated_member.clone())).unwrap()]).unwrap();
     assert!(
         allowed_channels_for_recipient(
             conn,
@@ -891,7 +893,7 @@ fn revoking_delegation_blocks_embedded_old_authority_and_its_issued_grants() {
             permission: ListPermission::Write,
             issued_by: "admin".into(),
             issued_at: f.now - 40,
-            expires_at: f.now + 200,
+            expires_at: syncnet::trust::Expiry::from_wire_unix(f.now + 200),
             signature: String::new(),
             admitter: Some(authority.clone()),
         };
@@ -1149,8 +1151,12 @@ fn signed_grant(signer: &SigningKey, mut grant: ListGrant) -> ListGrant {
     grant
 }
 
+/// A list grant or member role with 0 in `expiresAt` from an admitter whose ovlast expires
+/// must be refused. Read as syncnet reads a wire number, the 0 would be 1970: shorter than
+/// the ovlast, so the chain would pass, and the record would then never expire.
 #[test]
 fn zero_expiry_means_no_expiry_only_where_the_signer_may_grant_it() {
+    use syncnet::trust::Expiry;
     let f = Fixture::new();
     let admin = SigningKey::from_bytes(&[141; 32]);
     let reader = SigningKey::from_bytes(&[142; 32]);
@@ -1158,30 +1164,43 @@ fn zero_expiry_means_no_expiry_only_where_the_signer_may_grant_it() {
         .network
         .issue_ovlast("admin", &admin.verifying_key(), "root", f.now - 10, 40)
         .unwrap();
-    let grant =
-        |issued_by: &str, expires_at: i64, admitter: Option<&syncnet::trust::Ovlast>| ListGrant {
-            network: f.network.public_b64(),
-            grant_id: "grant-zero".into(),
-            list_sync_id: "list-a".into(),
-            recipient_pub_key: verifying_key_to_base64(&reader.verifying_key()),
-            permission: ListPermission::Write,
-            issued_by: issued_by.into(),
-            issued_at: f.now - 5,
-            expires_at,
-            signature: String::new(),
-            admitter: admitter.cloned(),
-        };
+    let with_zero = |issued_by: &str, admitter: Option<&syncnet::trust::Ovlast>| {
+        // The record as it comes in: JSON with 0 in `expiresAt`.
+        let mut json = serde_json::json!({
+            "network": f.network.public_b64(),
+            "grantId": "grant-zero",
+            "listSyncId": "list-a",
+            "recipientPubKey": verifying_key_to_base64(&reader.verifying_key()),
+            "permission": "write",
+            "issuedBy": issued_by,
+            "issuedAt": f.now - 5,
+            "expiresAt": 0,
+            "signature": "",
+        });
+        if let Some(ovlast) = admitter {
+            json["admitter"] = serde_json::to_value(ovlast).unwrap();
+        }
+        // Read from text, as records come in; syncnet reads an ovlast only from text.
+        serde_json::from_str::<ListGrant>(&json.to_string()).unwrap()
+    };
     let far = f.now + 20 * 365 * 24 * 3600;
 
-    // The network key may grant without an expiry, and such a grant still holds years on.
-    let from_root = signed_grant(&f.root, grant("root", 0, None));
+    // The network key may grant without an expiry; the grant holds years on, and its
+    // JSON and signed bytes still carry the 0, so grants signed before stay valid.
+    let from_root = signed_grant(&f.root, with_zero("root", None));
+    assert_eq!(from_root.expires_at, Expiry::NEVER);
+    assert!(
+        String::from_utf8(from_root.signed_bytes())
+            .unwrap()
+            .contains("\"expiresAt\":0,")
+    );
+    assert_eq!(serde_json::to_value(&from_root).unwrap()["expiresAt"], 0);
     from_root
         .verify(&f.network.public, &reader.verifying_key(), far)
         .unwrap();
 
-    // An admitter whose ovlast expires may not: read as a plain number the 0 would be
-    // 1970, pass as "shorter than the ovlast" and then never expire.
-    let from_admin = signed_grant(&admin, grant("admin", 0, Some(&authority)));
+    // An admitter whose ovlast expires may not.
+    let from_admin = signed_grant(&admin, with_zero("admin", Some(&authority)));
     assert!(
         from_admin
             .verify(&f.network.public, &reader.verifying_key(), f.now)
@@ -1196,7 +1215,7 @@ fn zero_expiry_means_no_expiry_only_where_the_signer_may_grant_it() {
         principal_id: "family-principal".into(),
         issued_by: "admin".into(),
         issued_at: f.now - 5,
-        expires_at: 0,
+        expires_at: Expiry::NEVER,
         signature: String::new(),
         admitter: Some(authority.clone()),
     };
@@ -1205,31 +1224,55 @@ fn zero_expiry_means_no_expiry_only_where_the_signer_may_grant_it() {
         ..role
     };
     assert!(
+        role.signed_bytes()
+            .windows(13)
+            .any(|w| w == b"\"expiresAt\":0")
+    );
+    assert!(
         role.verify(&f.network.public, &reader.verifying_key(), f.now)
             .is_err()
     );
+    // Stored, the role is refused too.
+    let db = Database::open_in_memory().unwrap();
+    let conn = db.test_connection();
+    store_control_record(
+        conn,
+        &f.network.public,
+        &ControlPayload::Ovlast(authority.clone()),
+        f.now,
+    )
+    .unwrap();
+    assert!(
+        store_control_record(
+            conn,
+            &f.network.public,
+            &ControlPayload::MemberRole(role),
+            f.now
+        )
+        .is_err()
+    );
 
-    // A time before 1970 is never issued and is not a way to say "no expiry" either.
+    // A time before 1970 is never issued and is not a way to say "no expiry" either:
+    // Go's zero time as a number would otherwise read as no expiry.
     for before_1970 in [-1, syncnet::trust::GO_ZERO_TIME_UNIX] {
-        let odd = signed_grant(&f.root, grant("root", before_1970, None));
-        assert!(
-            odd.verify(&f.network.public, &reader.verifying_key(), f.now)
-                .is_err()
-        );
+        let mut json = serde_json::to_value(&from_root).unwrap();
+        json["expiresAt"] = before_1970.into();
+        assert!(serde_json::from_str::<ListGrant>(&json.to_string()).is_err());
     }
 }
 
 #[test]
-fn stored_expiry_keeps_zero_for_no_expiry_only() {
+fn own_expiry_number_keeps_zero_for_no_expiry_only() {
+    use crate::acl_types::own_expiry::{from_number, number};
     use syncnet::trust::Expiry;
-    assert_eq!(crate::acl::stored_expiry(Expiry::NEVER), 0);
-    assert_eq!(
-        crate::acl::stored_expiry(Expiry::from_wire_unix(1_800_000_000)),
-        1_800_000_000
-    );
-    // 1970 and earlier are long past; they must not read as the 0 the queries keep.
-    assert_eq!(crate::acl::stored_expiry(Expiry::from_wire_unix(0)), -1);
-    assert_eq!(crate::acl::stored_expiry(Expiry::from_wire_unix(-5)), -1);
+    assert_eq!(number(Expiry::NEVER), 0);
+    assert_eq!(number(Expiry::from_wire_unix(1_800_000_000)), 1_800_000_000);
+    // 1970 and earlier are long past; they must not read as the 0 for no expiry.
+    assert_eq!(number(Expiry::from_wire_unix(0)), -1);
+    assert_eq!(number(Expiry::from_wire_unix(-5)), -1);
+    assert_eq!(from_number(0), Some(Expiry::NEVER));
+    assert_eq!(from_number(-1), None);
+    assert_eq!(from_number(syncnet::trust::GO_ZERO_TIME_UNIX), None);
 }
 
 #[test]
