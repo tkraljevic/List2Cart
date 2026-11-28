@@ -803,7 +803,7 @@ fn revoking_admin_device_key_closes_delegated_read_access_even_with_stale_flags(
     )
     .unwrap();
     // Simulate a cache written before that administrator was revoked.
-    conn.execute("INSERT INTO sync_trust_records(record_id,kind,subject_key,target_id,permission,issued_at,expires_at,revoked,raw_json) VALUES(?1,'membership',?2,'family-principal','own_device',?3,?4,0,?5)",params![format!("membership:{}",delegated_member.device_key),delegated_member.device_key,delegated_member.issued_at,delegated_member.expires_at,serde_json::to_string(&ControlPayload::Membership(delegated_member.clone())).unwrap()]).unwrap();
+    conn.execute("INSERT INTO sync_trust_records(record_id,kind,subject_key,target_id,permission,issued_at,expires_at,revoked,raw_json) VALUES(?1,'membership',?2,'family-principal','own_device',?3,?4,0,?5)",params![format!("membership:{}",delegated_member.device_key),delegated_member.device_key,delegated_member.issued_at,crate::acl::stored_expiry(delegated_member.expires_at),serde_json::to_string(&ControlPayload::Membership(delegated_member.clone())).unwrap()]).unwrap();
     assert!(
         allowed_channels_for_recipient(
             conn,
@@ -1142,4 +1142,143 @@ fn scope_migration_repairs_only_the_grant_scope_and_rolls_back_on_failure() {
     let allowed = allowed_channels_for_recipient(conn, &f.network.public, &public, f.now).unwrap();
     assert!(allowed.contains("list:list-b"));
     assert!(!allowed.contains("list:list-a"));
+}
+
+fn signed_grant(signer: &SigningKey, mut grant: ListGrant) -> ListGrant {
+    grant.signature = STANDARD.encode(signer.sign(&grant.signed_bytes()).to_bytes());
+    grant
+}
+
+#[test]
+fn zero_expiry_means_no_expiry_only_where_the_signer_may_grant_it() {
+    let f = Fixture::new();
+    let admin = SigningKey::from_bytes(&[141; 32]);
+    let reader = SigningKey::from_bytes(&[142; 32]);
+    let authority = f
+        .network
+        .issue_ovlast("admin", &admin.verifying_key(), "root", f.now - 10, 40)
+        .unwrap();
+    let grant =
+        |issued_by: &str, expires_at: i64, admitter: Option<&syncnet::trust::Ovlast>| ListGrant {
+            network: f.network.public_b64(),
+            grant_id: "grant-zero".into(),
+            list_sync_id: "list-a".into(),
+            recipient_pub_key: verifying_key_to_base64(&reader.verifying_key()),
+            permission: ListPermission::Write,
+            issued_by: issued_by.into(),
+            issued_at: f.now - 5,
+            expires_at,
+            signature: String::new(),
+            admitter: admitter.cloned(),
+        };
+    let far = f.now + 20 * 365 * 24 * 3600;
+
+    // The network key may grant without an expiry, and such a grant still holds years on.
+    let from_root = signed_grant(&f.root, grant("root", 0, None));
+    from_root
+        .verify(&f.network.public, &reader.verifying_key(), far)
+        .unwrap();
+
+    // An admitter whose ovlast expires may not: read as a plain number the 0 would be
+    // 1970, pass as "shorter than the ovlast" and then never expire.
+    let from_admin = signed_grant(&admin, grant("admin", 0, Some(&authority)));
+    assert!(
+        from_admin
+            .verify(&f.network.public, &reader.verifying_key(), f.now)
+            .is_err(),
+        "a grant with no expiry cannot outlive the ovlast that issued it"
+    );
+    let role = MemberRoleRecord {
+        network: f.network.public_b64(),
+        device_id: "reader".into(),
+        device_key: verifying_key_to_base64(&reader.verifying_key()),
+        role: MemberRole::FamilyMember,
+        principal_id: "family-principal".into(),
+        issued_by: "admin".into(),
+        issued_at: f.now - 5,
+        expires_at: 0,
+        signature: String::new(),
+        admitter: Some(authority.clone()),
+    };
+    let role = MemberRoleRecord {
+        signature: STANDARD.encode(admin.sign(&role.signed_bytes()).to_bytes()),
+        ..role
+    };
+    assert!(
+        role.verify(&f.network.public, &reader.verifying_key(), f.now)
+            .is_err()
+    );
+
+    // A time before 1970 is never issued and is not a way to say "no expiry" either.
+    for before_1970 in [-1, syncnet::trust::GO_ZERO_TIME_UNIX] {
+        let odd = signed_grant(&f.root, grant("root", before_1970, None));
+        assert!(
+            odd.verify(&f.network.public, &reader.verifying_key(), f.now)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn stored_expiry_keeps_zero_for_no_expiry_only() {
+    use syncnet::trust::Expiry;
+    assert_eq!(crate::acl::stored_expiry(Expiry::NEVER), 0);
+    assert_eq!(
+        crate::acl::stored_expiry(Expiry::from_wire_unix(1_800_000_000)),
+        1_800_000_000
+    );
+    // 1970 and earlier are long past; they must not read as the 0 the queries keep.
+    assert_eq!(crate::acl::stored_expiry(Expiry::from_wire_unix(0)), -1);
+    assert_eq!(crate::acl::stored_expiry(Expiry::from_wire_unix(-5)), -1);
+}
+
+#[test]
+fn revocation_kind_is_read_as_written() {
+    let f = Fixture::new();
+    let key = SigningKey::from_bytes(&[143; 32]);
+    for kind in ["membership", " clanstvo", "Clanstvo", "clanstvo ", ""] {
+        let db = Database::open_in_memory().unwrap();
+        let conn = db.test_connection();
+        store_control_record(
+            conn,
+            &f.network.public,
+            &member(&f, &key, f.now - 20),
+            f.now,
+        )
+        .unwrap();
+        assert!(
+            store_control_record(
+                conn,
+                &f.network.public,
+                &revocation(&f, &key, kind, "family"),
+                f.now
+            )
+            .is_err(),
+            "kind {kind:?} revokes nothing and is not stored"
+        );
+    }
+    let db = Database::open_in_memory().unwrap();
+    let conn = db.test_connection();
+    store_control_record(
+        conn,
+        &f.network.public,
+        &member(&f, &key, f.now - 20),
+        f.now,
+    )
+    .unwrap();
+    store_control_record(
+        conn,
+        &f.network.public,
+        &revocation(&f, &key, "clanstvo", "family"),
+        f.now,
+    )
+    .unwrap();
+    let scope: String = conn
+        .query_row(
+            "SELECT permission FROM sync_trust_records WHERE kind='revocation'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(scope, "membership");
 }

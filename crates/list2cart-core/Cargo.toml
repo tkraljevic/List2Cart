@@ -13,7 +13,7 @@ encoding_rs = "0.8"
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
-syncnet = { version = "0.0.1", git = "https://github.com/tkraljevic/syncnet", rev = "38459854f34848eecddfc8b74ee74acd579db352" }
+syncnet = { version = "0.0.1", git = "https://github.com/tkraljevic/syncnet", rev = "1677638c6b5c05f688b68f0451c906b8f0ccef87" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 rust_xlsxwriter = "0.102"

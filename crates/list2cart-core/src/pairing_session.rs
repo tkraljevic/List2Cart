@@ -685,7 +685,10 @@ fn sign_list_grant(
             permission: ListPermission::Write,
             issued_by: public_key_to_base64(ctx.device_key.verifying_key().as_bytes()),
             issued_at: validity.issued_at,
-            expires_at: validity.expires_at().map_err(|e| e.to_string())?,
+            expires_at: validity
+                .expires_at()
+                .and_then(crate::acl_types::own_expires_at)
+                .map_err(|e| e.to_string())?,
             signature: String::new(),
             admitter: Some(ovlast.clone()),
         };

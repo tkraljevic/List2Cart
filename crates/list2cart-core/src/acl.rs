@@ -1,6 +1,32 @@
 //! Stable control identities and scoped, conservative revocation decisions.
-use syncnet::trust::Ovlast;
+use syncnet::trust::{Expiry, Ovlast, Revocation, RevocationScope};
 use uuid::Uuid;
+
+/// What `sync_trust_records.expires_at` holds for an ovlast or a membership: the last
+/// second the record holds, or 0 for no expiry. The queries read the column that way
+/// (`expires_at = 0 OR expires_at >= now`). syncnet writes no expiry as Go's zero time,
+/// a large negative number those queries would take as long expired, and reads 0 as
+/// 1970, which must not land on the 0 that means no expiry.
+pub(crate) fn stored_expiry(expiry: Expiry) -> i64 {
+    match expiry.last_second() {
+        None => 0,
+        Some(unix) if unix > 0 => unix,
+        Some(_) => -1,
+    }
+}
+
+/// What a revocation revokes, under the name this crate keeps in the database and in its
+/// own checks. The kind is compared as written, as Go compares it: only `clanstvo` revokes
+/// a membership, only `ovlast` an ovlast, and `list_grant` is List2Cart's own. Any other
+/// kind, `membership` and a kind with spaces around it too, revokes nothing.
+pub(crate) fn revocation_scope(revocation: &Revocation) -> Option<&'static str> {
+    match revocation.scope() {
+        RevocationScope::Membership => Some("membership"),
+        RevocationScope::Ovlast => Some("ovlast"),
+        RevocationScope::Other("list_grant") => Some("list_grant"),
+        RevocationScope::Other(_) => None,
+    }
+}
 
 pub(crate) fn atomic(
     conn: &Connection,
