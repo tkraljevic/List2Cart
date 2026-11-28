@@ -25,7 +25,7 @@ jobs:
         run: bunx tauri build --bundles nsis,msi --ci
       - uses: actions/upload-artifact@v4
         with:
-          name: List2Cart-0.0.3-alpha-windows-x64
+          name: List2Cart-0.0.4-alpha-windows-x64
           if-no-files-found: error
           retention-days: 14
           path: |
@@ -55,7 +55,7 @@ jobs:
         run: bunx tauri build --bundles deb,appimage --ci
       - uses: actions/upload-artifact@v4
         with:
-          name: List2Cart-0.0.3-alpha-linux-x64
+          name: List2Cart-0.0.4-alpha-linux-x64
           if-no-files-found: error
           retention-days: 14
           path: |
@@ -88,19 +88,25 @@ jobs:
           bun test tools src/ui
           bunx tauri android init --ci --skip-targets-install
           bunx tauri android build --apk --target aarch64 --ci
-      - name: Testni potpis i provjera APK-a
+      - name: Potpis i provjera APK-a
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           set -euo pipefail
+          # The same key signs every release, so a new APK installs over the old one.
+          test -n "$ANDROID_KEYSTORE_B64" && test -n "$ANDROID_KEYSTORE_PASSWORD"
           APK=$(find src-tauri/gen/android/app/build/outputs/apk -name '*release*.apk' -type f | sort | head -n 1)
           test -n "$APK"
           mkdir -p alpha-artifacts
-          keytool -genkeypair -keystore "$RUNNER_TEMP/alpha.keystore" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname 'CN=List2Cart Alpha,O=Development,C=HR'
+          printf '%s' "$ANDROID_KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/izdanje.p12"
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -f -p 4 "$APK" "$RUNNER_TEMP/aligned.apk"
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign --ks "$RUNNER_TEMP/alpha.keystore" --ks-pass pass:android --key-pass pass:android --out alpha-artifacts/List2Cart_0.0.3-alpha_android_arm64.apk "$RUNNER_TEMP/aligned.apk"
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose alpha-artifacts/List2Cart_0.0.3-alpha_android_arm64.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign --ks "$RUNNER_TEMP/izdanje.p12" --ks-type PKCS12 --ks-key-alias list2cart --ks-pass env:ANDROID_KEYSTORE_PASSWORD --out alpha-artifacts/List2Cart_0.0.4-alpha_android_arm64.apk "$RUNNER_TEMP/aligned.apk"
+          rm -f "$RUNNER_TEMP/izdanje.p12"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs alpha-artifacts/List2Cart_0.0.4-alpha_android_arm64.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: List2Cart-0.0.3-alpha-android-arm64
+          name: List2Cart-0.0.4-alpha-android-arm64
           if-no-files-found: error
           retention-days: 14
           path: alpha-artifacts/*.apk
