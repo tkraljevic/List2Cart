@@ -246,7 +246,7 @@ fn snapshot_and_family_recovery_succeed_after_author_and_admin_revocations_and_s
         permission: ListPermission::Write,
         issued_by: "admin1".into(),
         issued_at: f.now - 90,
-        expires_at: f.now + 900,
+        expires_at: syncnet::trust::Expiry::from_wire_unix(f.now + 900),
         signature: String::new(),
         admitter: Some(admin1_ovlast.clone()),
     };
@@ -298,7 +298,7 @@ fn snapshot_and_family_recovery_succeed_after_author_and_admin_revocations_and_s
         permission: ListPermission::Write,
         issued_by: "admin2".into(),
         issued_at: f.now - 80,
-        expires_at: f.now + 900,
+        expires_at: syncnet::trust::Expiry::from_wire_unix(f.now + 900),
         signature: String::new(),
         admitter: Some(admin2_old.clone()),
     };
@@ -318,7 +318,7 @@ fn snapshot_and_family_recovery_succeed_after_author_and_admin_revocations_and_s
         permission: ListPermission::Write,
         issued_by: "admin2".into(),
         issued_at: f.now - 30,
-        expires_at: f.now + 900,
+        expires_at: syncnet::trust::Expiry::from_wire_unix(f.now + 900),
         signature: String::new(),
         admitter: Some(admin2_old.clone()),
     };

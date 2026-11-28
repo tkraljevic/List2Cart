@@ -4336,7 +4336,7 @@ dependencies = [
 [[package]]
 name = "syncnet"
 version = "0.0.1"
-source = "git+https://github.com/tkraljevic/syncnet?rev=1677638c6b5c05f688b68f0451c906b8f0ccef87#1677638c6b5c05f688b68f0451c906b8f0ccef87"
+source = "git+https://github.com/tkraljevic/syncnet?rev=bbc1e5eb89b89b7d09253726ce529924882bcc66#bbc1e5eb89b89b7d09253726ce529924882bcc66"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",

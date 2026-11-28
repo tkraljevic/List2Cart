@@ -114,7 +114,7 @@ fn store_control_record_inner(
                     o.device_key,
                     o.device_id,
                     o.issued_at,
-                    crate::acl::stored_expiry(o.expires_at),
+                    crate::acl_types::own_expiry::number(o.expires_at),
                     i32::from(revoked),
                     raw
                 ],
@@ -154,7 +154,7 @@ fn store_control_record_inner(
                     m.device_key,
                     m.device_key,
                     m.issued_at,
-                    crate::acl::stored_expiry(m.expires_at),
+                    crate::acl_types::own_expiry::number(m.expires_at),
                     i32::from(revoked),
                     raw
                 ],
@@ -199,7 +199,7 @@ fn store_control_record_inner(
                     r.principal_id,
                     role_str,
                     r.issued_at,
-                    r.expires_at,
+                    crate::acl_types::own_expiry::number(r.expires_at),
                     i32::from(revoked),
                     raw
                 ],
@@ -245,7 +245,7 @@ fn store_control_record_inner(
                     g.list_sync_id,
                     perm,
                     g.issued_at,
-                    g.expires_at,
+                    crate::acl_types::own_expiry::number(g.expires_at),
                     i32::from(revoked),
                     raw
                 ],

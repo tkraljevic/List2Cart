@@ -1289,7 +1289,7 @@ fn family_delegation_proof_precedes_envelopes_even_with_later_wrapper_uuid() {
         permission: ListPermission::Write,
         issued_by: "relevant-admin".into(),
         issued_at: f.now - 20,
-        expires_at: f.now + 900,
+        expires_at: syncnet::trust::Expiry::from_wire_unix(f.now + 900),
         signature: String::new(),
         admitter: Some(authority.clone()),
     };
