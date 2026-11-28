@@ -3,8 +3,31 @@ use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use syncnet::identity::public_key_to_base64;
 use syncnet::trust::{
-    NetworkKey, Ovlast, TrustError, Validity, verify_admitter_chain, verify_ed25519_b64,
+    Expiry, NetworkKey, Ovlast, TrustError, Validity, verify_admitter_chain, verify_ed25519_b64,
 };
+
+/// Reads the `expires_at` of a member role or a list grant. These two records are
+/// List2Cart's own and keep the expiry as Unix seconds, with 0 for no expiry. syncnet
+/// writes no expiry as Go's zero time and reads 0 as 1970, so the 0 is turned into
+/// [`Expiry::NEVER`] here and nowhere else. A time before 1970 is never issued.
+fn own_expiry(unix: i64) -> Result<Expiry, TrustError> {
+    match unix {
+        0 => Ok(Expiry::NEVER),
+        unix if unix > 0 => Ok(Expiry::from_wire_unix(unix)),
+        _ => Err(TrustError::InvalidFormat("expiry before 1970".into())),
+    }
+}
+
+/// The `expires_at` a member role or a list grant is issued with. An issued record always
+/// expires, and its last second must not be written as the 0 that means no expiry.
+pub(crate) fn own_expires_at(expiry: Expiry) -> Result<i64, TrustError> {
+    match expiry.last_second() {
+        Some(unix) if unix > 0 => Ok(unix),
+        _ => Err(TrustError::InvalidFormat(
+            "validity expiry out of range".into(),
+        )),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,13 +110,13 @@ impl MemberRoleRecord {
         if admitter_pub_b64 != ovlast.device_key {
             return Err(TrustError::UnauthorizedSigner);
         }
-        if issued_at < ovlast.issued_at || (ovlast.expires_at > 0 && issued_at > ovlast.expires_at)
-        {
+        if issued_at < ovlast.issued_at || ovlast.expires_at.is_expired_at(issued_at) {
             return Err(TrustError::Expired);
         }
-        let mut exp = validity.expires_at()?;
-        if ovlast.expires_at > 0 && exp > ovlast.expires_at {
-            exp = ovlast.expires_at;
+        // A role does not outlive the ovlast it was admitted with.
+        let mut exp = own_expires_at(validity.expires_at()?)?;
+        if let Some(limit) = ovlast.expires_at.last_second() {
+            exp = exp.min(limit);
         }
         let issued_by = ovlast.device_id.clone();
         let mut rec = Self {
@@ -125,16 +148,17 @@ impl MemberRoleRecord {
         if self.device_key != public_key_to_base64(device_key.as_bytes()) {
             return Err(TrustError::KeyMismatch);
         }
+        let expires_at = own_expiry(self.expires_at)?;
         let signer = verify_admitter_chain(
             network_pub,
             self.admitter.as_ref(),
             &self.issued_by,
             self.issued_at,
-            self.expires_at,
+            expires_at,
             now_unix,
         )?;
         verify_ed25519_b64(&signer, &self.signed_bytes(), &self.signature)?;
-        if self.expires_at > 0 && now_unix > self.expires_at {
+        if expires_at.is_expired_at(now_unix) {
             return Err(TrustError::Expired);
         }
         Ok(())
@@ -160,7 +184,7 @@ pub fn issue_member_role(
         principal_id: principal_id.to_owned(),
         issued_by: issued_by.to_owned(),
         issued_at: validity.issued_at,
-        expires_at: validity.expires_at()?,
+        expires_at: own_expires_at(validity.expires_at()?)?,
         signature: String::new(),
         admitter: None,
     };
@@ -234,16 +258,17 @@ impl ListGrant {
         if self.recipient_pub_key != public_key_to_base64(recipient_key.as_bytes()) {
             return Err(TrustError::KeyMismatch);
         }
+        let expires_at = own_expiry(self.expires_at)?;
         let signer = verify_admitter_chain(
             network_pub,
             self.admitter.as_ref(),
             &self.issued_by,
             self.issued_at,
-            self.expires_at,
+            expires_at,
             now_unix,
         )?;
         verify_ed25519_b64(&signer, &self.signed_bytes(), &self.signature)?;
-        if self.expires_at > 0 && now_unix > self.expires_at {
+        if expires_at.is_expired_at(now_unix) {
             return Err(TrustError::Expired);
         }
         Ok(())
@@ -269,7 +294,7 @@ pub fn issue_list_grant(
         permission,
         issued_by: issued_by.to_owned(),
         issued_at: validity.issued_at,
-        expires_at: validity.expires_at()?,
+        expires_at: own_expires_at(validity.expires_at()?)?,
         signature: String::new(),
         admitter: None,
     };

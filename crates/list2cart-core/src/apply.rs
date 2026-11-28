@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use syncnet::identity::{parse_public_key, public_key_to_base64};
-use syncnet::trust::{MAX_CLOCK_SKEW_SECS, SignedVersionEnvelope};
+use syncnet::trust::{MAX_CLOCK_SKEW_SECS, RevocationScope, SignedVersionEnvelope};
 pub use syncnet::wire::bundle_v2::ProtectedBundleV2;
 use uuid::Uuid;
 
@@ -114,7 +114,7 @@ fn store_control_record_inner(
                     o.device_key,
                     o.device_id,
                     o.issued_at,
-                    o.expires_at,
+                    crate::acl::stored_expiry(o.expires_at),
                     i32::from(revoked),
                     raw
                 ],
@@ -154,7 +154,7 @@ fn store_control_record_inner(
                     m.device_key,
                     m.device_key,
                     m.issued_at,
-                    m.expires_at,
+                    crate::acl::stored_expiry(m.expires_at),
                     i32::from(revoked),
                     raw
                 ],
@@ -263,10 +263,9 @@ fn store_control_record_inner(
             {
                 return Err("Potpisnik opoziva nema ovlast na mrezi".to_owned());
             }
-            let scope = r.scope().map_err(|e| e.to_string())?;
-            if !matches!(scope, "membership" | "ovlast" | "list_grant") {
+            let Some(scope) = crate::acl::revocation_scope(r) else {
                 return Err("Nepoznata vrsta opoziva".into());
-            }
+            };
             if r.public_key == network_b64 && scope != "list_grant" {
                 return Err(
                     "Korijenski ključ mreže nije članstvo ni delegirana ovlast uređaja".into(),
@@ -417,10 +416,9 @@ pub(crate) fn control_payload_is_relayable(
             {
                 return Err("Potpisnik opoziva nema ovlast na mrezi".to_owned());
             }
-            let scope = r.scope().map_err(|e| e.to_string())?;
-            if !matches!(scope, "membership" | "ovlast" | "list_grant") {
+            let Some(scope) = crate::acl::revocation_scope(r) else {
                 return Err("Nepoznata vrsta opoziva".into());
-            }
+            };
             if r.public_key == network_b64 && scope != "list_grant" {
                 return Err(
                     "Korijenski ključ mreže nije članstvo ni delegirana ovlast uređaja".into(),
@@ -1438,7 +1436,7 @@ pub(crate) fn apply_remote_versions_in_transaction(
     let control_rank = |v: &Version| match serde_json::from_str::<ControlPayload>(&v.payload) {
         Ok(ControlPayload::Ovlast(_)) => 0,
         Ok(ControlPayload::Revocation(r))
-            if r.scope() == Ok("ovlast")
+            if r.scope() == RevocationScope::Ovlast
                 || r.signer_key == net_b64
                 || v.author_pub_key == net_b64 =>
         {

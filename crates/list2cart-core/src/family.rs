@@ -32,12 +32,12 @@ impl Needed {
                     || (self.grants.contains(&g.grant_id)
                         && channels.contains(&format!("list:{}", g.list_sync_id)))
             }
-            ControlPayload::Revocation(r) => match r.scope() {
-                Ok("membership") => {
+            ControlPayload::Revocation(r) => match crate::acl::revocation_scope(r) {
+                Some("membership") => {
                     self.members.contains(&r.public_key) || self.admins.contains(&r.public_key)
                 }
-                Ok("ovlast") => self.admins.contains(&r.public_key),
-                Ok("list_grant") => self.grants.contains(&r.target_id),
+                Some("ovlast") => self.admins.contains(&r.public_key),
+                Some("list_grant") => self.grants.contains(&r.target_id),
                 _ => {
                     self.members.contains(&r.public_key)
                         || self.admins.contains(&r.public_key)
@@ -265,7 +265,7 @@ pub(crate) fn proofs(
     for index in selected {
         let (version, ctrl, _) = &entries[index];
         if let ControlPayload::Revocation(r) = ctrl
-            && r.scope().is_err()
+            && r.kind.trim().is_empty()
         {
             return Err("Legacy opoziv nema siguran opseg za obiteljski paket".into());
         }
