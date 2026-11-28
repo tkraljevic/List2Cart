@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - 'codex/build-alpha-*'
+      - 'izdanje/*'
 
 permissions:
   contents: read

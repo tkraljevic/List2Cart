@@ -4,7 +4,7 @@
 
 ## Radni ugovor
 
-- Prije svake faze pročitaj aktualne datoteke, upute i Git status. Sačuvaj postojeće izmjene; ne resetiraj radnu kopiju. Za novu granu koristi `codex/` prefiks.
+- Prije svake faze pročitaj aktualne datoteke, upute i Git status. Sačuvaj postojeće izmjene; ne resetiraj radnu kopiju. Novu granu nazovi po onome što mijenja, bez imena alata.
 - EMM na početku i kratki digest na kraju; tilth za pregled koda, RTK za ostale naredbe. Ne stavljaj privatne ključeve u memoriju ili izvještaj.
 - goCOP i syncnet pregledavati kao izvore; ne mijenjati ih radi ovog zadatka. Testne prilagodbe izvuci u List2Cart testno područje uz očuvanje pripadnih obavijesti o licenci.
 - Jedan zadatak = mali pregledljiv zahvat s opaženim dokazom. Ne označavaj dovršenim zato što kompajlira. Nema AI autorstva/koautorstva u commitima.
