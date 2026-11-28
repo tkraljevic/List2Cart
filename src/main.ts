@@ -422,8 +422,13 @@ function pageHeader(title: string, description: string, action = ""): string {
 }
 
 function currentList(): ShoppingList | undefined {
-  // Without a choice, the first list that still has something to buy.
-  return model.lists.find(l => l.id === model.selectedListId) ?? openListsFirst(model.lists)[0];
+  const chosen = model.lists.find(l => l.id === model.selectedListId);
+  if (chosen) return chosen;
+  // Without a choice, the first list that still has something to buy. It then stays
+  // the open one, so finishing it does not put another list in front of the user.
+  const first = openListsFirst(model.lists)[0];
+  model.selectedListId = first?.id ?? null;
+  return first;
 }
 
 /** The list item each cart line was made from, by cart line id; a saved receipt marks those items bought. */
