@@ -130,7 +130,12 @@ pub fn run_migrations(conn: &Connection) -> Result<(), String> {
     if current_ver < 8 {
         // The store an item's price holds for; empty when the item names none.
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-        add_column_if_missing(&tx, "planned_items", "store_name", "TEXT NOT NULL DEFAULT ''")?;
+        add_column_if_missing(
+            &tx,
+            "planned_items",
+            "store_name",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
         tx.execute(
             "INSERT INTO schema_migrations(version,applied_at) VALUES(8,datetime('now'))",
             [],
