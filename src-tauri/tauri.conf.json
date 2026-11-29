@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "List2Cart",
-  "version": "0.0.4-alpha",
+  "version": "0.0.5-alpha",
   "identifier": "hr.list2cart.app",
   "build": {
     "beforeDevCommand": "bun run dev",
