@@ -33,7 +33,8 @@ pairing-port
 *.list2cart.json
 
 # Sustav, skice dizajna i razvojni alati
-docs/design/
+# Razvojni planovi i bilješke ostaju samo lokalno
+/docs/
 .DS_Store
 Thumbs.db
 .quality/

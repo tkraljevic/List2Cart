@@ -10,7 +10,7 @@
   - **Članovi obitelji (`family_member`):** Paket sadrži isključivo odabrane popise za kupnju (`shared_lists`) te trgovine i artikle povezane s tim popisima, dok osobni računi ostaju privatni.
   - **Evidencija članova i SAS kod:** Lokalno registrirani uređaji i članovi obitelji definiraju dopuštene uloge, SAS kod za provjeru paketa pri uvozu te popis dijeljenih lista. Izravni mrežni P2P transport između uređaja predviđen je u nadolazećim izdanjima.
 
-Razvoj Rust sinkronizacije i provjereni rezultati prate se u [docs/sync/STATUS.md](docs/sync/STATUS.md). Lokalni upisi sada imaju potpune potpisane verzije i trajni identitet uređaja. Privatni ključevi čuvaju se u zasebnim `*.device.key`/`*.network.key` datotekama uz bazu; sama kopija baze ne sadrži ključ za oporavak identiteta. Automatski LAN/WebSync još nije dovršen.
+Lokalni upisi sada imaju potpune potpisane verzije i trajni identitet uređaja. Privatni ključevi čuvaju se u zasebnim `*.device.key`/`*.network.key` datotekama uz bazu; sama kopija baze ne sadrži ključ za oporavak identiteta. Automatski LAN/WebSync još nije dovršen.
 
 ## Što aplikacija omogućuje
 
