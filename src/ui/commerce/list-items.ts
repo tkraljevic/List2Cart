@@ -89,6 +89,21 @@ export function storeForGroup(stores: readonly Store[], groupKey: string): Store
   return groupKey ? stores.find(store => storeKey(store.name) === groupKey) : undefined;
 }
 
+/**
+ * What goes into the cart for a purchase in one store: that store's items and the
+ * ones that name no store, since those can be bought anywhere. Without a store,
+ * everything left on the list.
+ */
+export function itemsForPurchase(items: readonly PlannedItem[], groupKey: string | null): PlannedItem[] {
+  if (!groupKey) return [...items];
+  return items.filter(item => { const key = storeKey(item.store_name); return key === groupKey || !key; });
+}
+
+/** Stores of a list with something left to buy, in the order the list shows them. */
+export function storesLeft(items: readonly PlannedItem[]): StoreGroup[] {
+  return groupByStore(items).filter(g => g.key && g.remaining > 0);
+}
+
 /** A cart line together with the list item it was made from. */
 export interface CartLine {
   item: CartItem;
@@ -115,20 +130,20 @@ export function cartLinesFor(items: readonly PlannedItem[], inCart: ReadonlySet<
   }));
 }
 
-function renderRow(item: PlannedItem, escape: Escape, removeIcon: string): string {
-  return `<div class="plan-row ${item.checked ? "is-checked" : ""}"><label class="row grow"><input type="checkbox" data-toggle-plan="${item.id}" ${item.checked ? "checked" : ""} /><span class="item-copy"><span class="item-title">${escape(item.name)}</span><span class="item-sub">${formatQuantity(item.quantity)} ${item.unit === "l" ? "L" : item.unit}</span></span></label><button class="text-button cart-edit-trigger" type="button" data-edit-plan="${item.id}" aria-label="Uredi količinu, cijenu i trgovinu za ${escape(item.name)}">${escape(formatCents(lineCents(item)))}<span>Uredi</span></button><button class="icon-button btn-danger-ghost no-print" type="button" data-remove-plan="${escape(item.sync_id)}" aria-label="Ukloni ${escape(item.name)}">${removeIcon}</button></div>`;
+function renderRow(item: PlannedItem, escape: Escape): string {
+  return `<div class="plan-row ${item.checked ? "is-checked" : ""}"><label class="row grow"><input type="checkbox" data-toggle-plan="${item.id}" ${item.checked ? "checked" : ""} /><span class="item-copy"><span class="item-title">${escape(item.name)}</span><span class="item-sub">${formatQuantity(item.quantity)} ${item.unit === "l" ? "L" : item.unit}</span></span></label><button class="text-button cart-edit-trigger" type="button" data-edit-plan="${item.id}" aria-label="Uredi količinu, cijenu i trgovinu za ${escape(item.name)}">${escape(formatCents(lineCents(item)))}<span>Uredi</span></button></div>`;
 }
 
 /**
  * The rows of a list. As soon as one item names a store, the rows stand under
  * their stores, each with what is left to buy there.
  */
-export function renderPlanItems(items: readonly PlannedItem[], escape: Escape, removeIcon: string): string {
+export function renderPlanItems(items: readonly PlannedItem[], escape: Escape): string {
   const groups = groupByStore(items);
-  if (!groups.some(g => g.key)) return items.map(item => renderRow(item, escape, removeIcon)).join("");
+  if (!groups.some(g => g.key)) return items.map(item => renderRow(item, escape)).join("");
   return groups.map(group => `<section class="plan-group ${group.remaining ? "" : "is-done"}" aria-label="${escape(group.label)}">
-    <div class="plan-group-head"><h3>${escape(group.label)}</h3><span class="item-sub">${escape(groupSummary(group))}</span>${group.remaining ? `<button class="btn btn-outline plan-group-go no-print" type="button" data-shop-group="${escape(group.key)}" aria-label="${escape(group.key ? `Kupujem u trgovini ${group.label}` : "Kupujem artikle bez trgovine")}">${group.key ? "Kupujem ovdje" : "Kupujem ovo"}</button>` : ""}</div>
-    ${group.items.map(item => renderRow(item, escape, removeIcon)).join("")}</section>`).join("");
+    <div class="plan-group-head"><h3>${escape(group.label)}</h3><span class="item-sub">${escape(groupSummary(group))}</span></div>
+    ${group.items.map(item => renderRow(item, escape)).join("")}</section>`).join("");
 }
 
 /**

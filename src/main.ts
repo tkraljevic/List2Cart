@@ -6,17 +6,14 @@ import {
   scan as scanNativeBarcode,
 } from "@tauri-apps/plugin-barcode-scanner";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { exit as exitApp, onBackButtonPress } from "@tauri-apps/api/app";
 import {
   addNetworkMember,
-  retailSources,
-  retailSearch,
   retailAllSources,
   retailHomeBranches,
   setRetailHomeBranches,
   removeRetailHomeBranch,
   retailSearchHome,
-  inspectPriceCsv,
-  readPriceCsv,
   saveSyncPackage,
   incompleteReceiptCount,
   identityConflicts,
@@ -43,6 +40,7 @@ import {
   getProductStorePrices,
   importSyncBundleJson,
   listenLanStatusChanged,
+  listenDataChanged,
   listNetworkMembers,
   listProducts,
   listReceipts,
@@ -68,7 +66,9 @@ import {
   updatePlannedItem,
   triggerLanSync,
   upsertProduct,
-  verifyReceipt,
+  archiveReceipt,
+  archiveStore,
+  parseEuroCents,
 } from "./api";
 import type {
   FoundLanPeer,
@@ -77,7 +77,7 @@ import type {
   PairStatusView,
   PeerSyncRecord,
 } from "./api";
-import type { PriceSource, RetailResults, RetailProduct, CsvInspection, CsvMapping, HomeBranch } from "./api";
+import type { HomeBranch } from "./api";
 import { SyncTracker } from "./sync-progress";
 import { compareBasket, formatDate, formatQuantity, resolveBasketProduct, sharedListNames } from "./shopping";
 import type { BasketComparison } from "./shopping";
@@ -86,10 +86,11 @@ import { renderNavigation, renderProductTabs } from "./ui/shell";
 import { editCartItem, renderCartEditor } from "./ui/commerce/cart-editor";
 import { renderListCards } from "./ui/commerce/lists";
 import { editPlannedItem, renderPlanEditor } from "./ui/commerce/plan-editor";
-import { NO_STORE_LABEL, cartLinesFor, countItems, groupByStore, isListDone, openListsFirst, renderPlanItems, storeChoices, storeForGroup, storeKey } from "./ui/commerce/list-items";
-import type { StoreGroup } from "./ui/commerce/list-items";
+import { NO_STORE_LABEL, cartLinesFor, countItems, isListDone, itemsForPurchase, openListsFirst, renderPlanItems, storeChoices, storeForGroup, storeKey, storesLeft } from "./ui/commerce/list-items";
 import { createListWithRefresh, listCreationError } from "./ui/commerce/list-creation";
-import { CHAINS, chainForStoreName, chainName, formatOfferToast, matchLocalProducts, rankOffers, renderBranchSetup, renderQuickFind, suggestPicks } from "./ui/commerce/quick-find";
+import { listLineStatus, matchCartLine, mergeInto, newCartLine, offerAmount, pairCandidates, pairInto, withPrice } from "./ui/commerce/cart-lines";
+import type { NewLine } from "./ui/commerce/cart-lines";
+import { branchName, branchesNear, chainForStoreName, chainName, chainsWithoutStore, formatOfferToast, homeBranchFor, matchLocalProducts, myStoreRows, rankOffers, renderBranchSetup, renderQuickFind, suggestPicks } from "./ui/commerce/quick-find";
 import type { BranchSetupState, QuickFindState } from "./ui/commerce/quick-find";
 import { renderFamily, renderMemberDialog as renderMemberView } from "./ui/family";
 import { renderAbout } from "./ui/about";
@@ -100,15 +101,44 @@ import type { FamilyViewState, ViewHelpers } from "./ui/contracts";
 import "./ui/family-sync.css";
 
 const syncTracker = new SyncTracker(() => render());
-const retail = {sources:[] as PriceSource[],results:null as RetailResults|null,query:"",branch:"",busy:false,error:"",storeId:0};
-const localPriceCsv = {bytes:[] as number[],inspection:null as CsvInspection|null,filename:"",products:null as RetailProduct[]|null,storeId:0};
 /** Suggestions under the list's add field: own products and today's price lists. */
 const quickFind: QuickFindState = { query: "", busy: false, error: "", results: null, searchedQuery: "" };
 let quickFindSeq = 0;
 let quickFindTimer: number | undefined;
 let quickFindRunning: Promise<unknown> = Promise.resolve();
 let homeBranches: HomeBranch[] = [];
-const branchSetup: BranchSetupState & { open: boolean } = { open: false, place: "", all: null, busy: false, error: "", picked: {} };
+const branchSetup: BranchSetupState = { place: "", all: null, busy: false, error: "", picked: {} };
+/** The page the branch picker was opened from; saving returns there. */
+let branchSetupReturnTab: Tab | null = null;
+/** The store row whose removal waits for a yes, by its row name. */
+let confirmRemoveStore: string | null = null;
+let receiptSaving = false;
+/** True once the user changed Količina or Jedinica in Kupnja; a scan setting the unit does not count. */
+let cartAmountTyped = false;
+/** "Količina, cijena i trgovina" left open by the user, and a store name typed at "Kreni"; kept across redraws. */
+let planDetailsOpen = false;
+let shopNewStoreName = "";
+/** The list whose "U kojoj si trgovini?" question is open. */
+let shopChooserListId: number | null = null;
+/** True while a typed item is being added, so a double tap adds it once. */
+let addingPlanned = false;
+let confirmEmptyCart = false;
+/** The photo chosen in the catalog; the cart has its own. */
+let draftCatPhoto: string | null = null;
+
+/** A chosen photo made small on this device; the core takes images up to 1.5 MB. */
+async function shrinkImage(file: File, size = 480): Promise<string> {
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, size / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+  canvas.getContext("2d")?.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close();
+  const webp = canvas.toDataURL("image/webp", 0.8);
+  return webp.startsWith("data:image/webp") ? webp : canvas.toDataURL("image/jpeg", 0.8);
+}
+let confirmDeleteReceipt = false;
 import type {
   CartItem,
   LedgerStats,
@@ -196,7 +226,6 @@ interface AppModel {
   draftPrice: string;
   draftCatBarcode: string;
   draftCatName: string;
-  draftCatPrice: string;
   draftNewList: string;
   draftPlanName: string;
   draftPlanQty: string;
@@ -245,7 +274,6 @@ interface AppModel {
   comparisonBusy: boolean;
   comparisonError: string;
   comparisonLoaded: boolean;
-  retailOpen: boolean;
   exportListIds: string[];
 }
 
@@ -256,7 +284,7 @@ const model: AppModel = {
   resolvingConflict: false,
   tab: "planer",
   stores: [],
-  selectedStoreId: 1,
+  selectedStoreId: 0,
   cart: [],
   receiptTotalInput: "",
   products: [],
@@ -281,7 +309,6 @@ const model: AppModel = {
   draftPrice: "",
   draftCatBarcode: "",
   draftCatName: "",
-  draftCatPrice: "",
   draftNewList: "",
   draftPlanName: "",
   draftPlanQty: "1",
@@ -325,7 +352,6 @@ const model: AppModel = {
   comparisonBusy: false,
   comparisonError: "",
   comparisonLoaded: false,
-  retailOpen: false,
   exportListIds: [],
 };
 
@@ -337,6 +363,8 @@ let editingPlanItemId: number | null = null;
 let scannerDecodeTimer: number | null = null;
 let pairPollTimer: number | null = null;
 let nativeScannerActive = false;
+/** Set when the user left the phone scanner; the web scanner must not open in its place. */
+let nativeScanCancelled = false;
 
 /** Cancel native work before dismissing the dialog; ignore stale IPC completions. */
 async function cancelPairing(): Promise<void> {
@@ -396,18 +424,45 @@ function showToast(msg: string) {
   }, 3200);
 }
 
-function activeStore(): Store | undefined {
-  return model.stores.find((s) => s.id === model.selectedStoreId) ?? model.stores[0];
+/** The store an empty purchase starts with: the only store, or none so the user chooses. */
+const defaultStoreId = (stores: readonly Store[]) => stores.length === 1 ? stores[0].id : 0;
+
+/** After stores were read again: a purchase store that is gone is not replaced silently. */
+function keepPurchaseStore(stores: readonly Store[]): void {
+  if (stores.some(s => s.id === model.selectedStoreId)) return;
+  const lost = model.cart.length > 0 && model.selectedStoreId !== 0;
+  model.selectedStoreId = model.cart.length ? 0 : defaultStoreId(stores);
+  if (lost) showToast("Trgovina ove kupnje više nije među tvojim trgovinama (maknuta je, možda na drugom uređaju). Odaberi u kojoj si.");
+}
+
+/** The store of the purchase in progress; none until it is chosen, never a silent first store. */
+function purchaseStore(): Store | undefined {
+  return model.stores.find((s) => s.id === model.selectedStoreId);
 }
 
 function cartTotalCents(): number {
   return model.cart.reduce((acc, i) => acc + i.total_cents, 0);
 }
 
-function parseEuroToCents(raw: string): number {
-  const normalized = raw.replace(",", ".").replace(/[^0-9.]/g, "");
-  const val = Number.parseFloat(normalized);
-  return Number.isFinite(val) && val > 0 ? Math.round(val * 100) : 0;
+/** A quantity as typed ("1,5" or "2"); null when it is not above zero. */
+function parseQuantity(raw: string): number | null {
+  const text = raw.trim().replace(",", ".");
+  if (!text) return 1;
+  const value = Number(text);
+  return /^\d+(\.\d{1,3})?$/.test(text) && value > 0 && value <= 1e9 ? value : null;
+}
+
+/** The amount typed from the till: 0 when none, null when it is no amount. */
+function typedReceiptCents(): number | null {
+  return parseEuroCents(model.receiptTotalInput);
+}
+
+function receiptMatchHtml(): string {
+  if (!model.receiptTotalInput.trim()) return '<p class="item-sub">Upiši iznos s računa za usporedbu.</p>';
+  const typed = typedReceiptCents();
+  if (typed === null) return '<div class="match-status unmatched" role="status">Iznos nije ispravan. Upiši ga ovako: 12,49</div>';
+  const diff = cartTotalCents() - typed;
+  return `<div class="match-status ${diff === 0 ? "matched" : "unmatched"}" role="status">${diff === 0 ? "Zbroj se podudara · razlika 0,00 €" : `Razlika: ${escapeHtml(formatCents(diff))}`}</div>`;
 }
 
 function renderSidebar(): string {
@@ -434,6 +489,151 @@ function currentList(): ShoppingList | undefined {
 /** The list item each cart line was made from, by cart line id; a saved receipt marks those items bought. */
 const cartOrigins = new Map<string, number>();
 
+const CART_KEY = "list2cart.kosarica";
+let cartRestored = false;
+const UNITS: readonly Unit[] = ["kom", "kg", "g", "l", "ml"];
+
+function isCartItem(value: unknown): value is CartItem {
+  const v = value as CartItem | null;
+  return !!v && typeof v.id === "string" && typeof v.name === "string" && typeof v.barcode === "string"
+    && typeof v.quantity === "number" && v.quantity > 0 && UNITS.includes(v.unit)
+    && Number.isSafeInteger(v.unit_price_cents) && Number.isSafeInteger(v.total_cents);
+}
+
+/** Keeps the cart on this device, so closing the app in the shop does not lose it. */
+function persistCart(): void {
+  // Before the saved cart is read back, an empty one must not overwrite it.
+  if (!cartRestored) return;
+  try {
+    if (!model.cart.length && !model.receiptTotalInput) {
+      localStorage.removeItem(CART_KEY);
+      return;
+    }
+    localStorage.setItem(CART_KEY, JSON.stringify({ cart: model.cart, origins: [...cartOrigins], taken: [...cartTaken], removed: [...removedFromCart], dismissed: [...pairDismissed], receipt: model.receiptTotalInput, storeId: model.selectedStoreId }));
+  } catch {
+    // Full or blocked storage: no stale copy may come back later; the cart stays in memory.
+    try { localStorage.removeItem(CART_KEY); } catch { /* storage unusable */ }
+  }
+}
+
+function restoreCart(): void {
+  try {
+    const raw = localStorage.getItem(CART_KEY);
+    if (!raw) return;
+    const saved = JSON.parse(raw) as { cart?: unknown; origins?: unknown; taken?: unknown; removed?: unknown; dismissed?: unknown; receipt?: unknown; storeId?: unknown };
+    if (!Array.isArray(saved.cart)) return;
+    model.cart = saved.cart.filter(isCartItem);
+    cartOrigins.clear();
+    if (Array.isArray(saved.origins)) {
+      for (const pair of saved.origins) {
+        if (Array.isArray(pair) && typeof pair[0] === "string" && Number.isSafeInteger(pair[1]) && model.cart.some(i => i.id === pair[0])) cartOrigins.set(pair[0], pair[1]);
+      }
+    }
+    cartTaken.clear();
+    if (Array.isArray(saved.taken)) for (const id of saved.taken) if (typeof id === "string" && model.cart.some(i => i.id === id)) cartTaken.add(id);
+    removedFromCart.clear();
+    if (Array.isArray(saved.removed)) for (const id of saved.removed) if (Number.isSafeInteger(id)) removedFromCart.add(id);
+    pairDismissed.clear();
+    if (Array.isArray(saved.dismissed)) for (const id of saved.dismissed) if (typeof id === "string") pairDismissed.add(id);
+    if (typeof saved.receipt === "string") model.receiptTotalInput = saved.receipt;
+    if (typeof saved.storeId === "number") model.selectedStoreId = saved.storeId;
+  } catch {
+    // Unreadable: start with an empty cart.
+  } finally {
+    cartRestored = true;
+  }
+}
+
+/** List lines the user has taken in the shop (scanned or matched); the others still wait. */
+const cartTaken = new Set<string>();
+/** List items the user took out of the cart in this purchase; starting it again leaves them out. */
+const removedFromCart = new Set<number>();
+/** Own cart lines the user said are not a list item; the question beside them is gone. */
+const pairDismissed = new Set<string>();
+
+const cartState = () => ({ cart: model.cart, origins: cartOrigins, taken: cartTaken });
+
+/**
+ * Puts an article into the cart. The same article (same barcode, or a list line of
+ * the same name) is not counted twice: a list line takes the real price, a line
+ * already taken counts one more. When the new line may be a hand-written list item,
+ * a question appears, but the article is in the cart whatever the answer.
+ * Returns a note for the user.
+ */
+function addCartLine(line: NewLine, typedQuantity = false): string {
+  const target = matchCartLine(cartState(), line);
+  if (target) {
+    const firstTime = cartOrigins.has(target.id) && !cartTaken.has(target.id);
+    const merged = mergeInto(target, line, firstTime, typedQuantity);
+    model.cart = model.cart.map(item => item.id === target.id ? merged : item);
+    cartTaken.add(target.id);
+    const amount = `${formatQuantity(merged.quantity)} ${merged.unit === "l" ? "L" : merged.unit}`;
+    return firstTime ? `${merged.name} s popisa je u košarici: ${amount} po ${formatCents(merged.unit_price_cents)}.`
+      : `${merged.name} je već bio u košarici; sad ${amount}.`;
+  }
+  model.cart.push(newCartLine(line, crypto.randomUUID()));
+  return "";
+}
+
+/** "Da, Mlijeko": the own line is that hand-written list line; one line remains. */
+function pairLine(ownId: string, listLineId: string): void {
+  const own = model.cart.find(item => item.id === ownId);
+  const listed = model.cart.find(item => item.id === listLineId);
+  if (!own || !listed) return;
+  const merged = pairInto(listed, own, cartTaken.has(own.id));
+  model.cart = model.cart.filter(item => item.id !== own.id).map(item => item.id === listed.id ? merged : item);
+  cartTaken.add(listed.id);
+  renderInPlace();
+  showToast(`${merged.name} je stavka s popisa; u košarici je jednom.`);
+}
+
+/** The question beside an own line that may be a hand-written list item. */
+function pairQuestion(item: CartItem): string {
+  if (pairDismissed.has(item.id)) return "";
+  const candidates = pairCandidates(cartState(), item);
+  if (!candidates.length) return "";
+  return `<div class="pair-question no-print"><span class="item-sub">Je li to s popisa?</span>${candidates.map(c => `<button class="btn btn-outline" type="button" data-pair-own="${escapeHtml(item.id)}" data-pair-line="${escapeHtml(c.id)}">Da, ${escapeHtml(c.name)}</button>`).join("")}<button class="btn btn-subtle" type="button" data-pair-no="${escapeHtml(item.id)}">Ne</button></div>`;
+}
+
+/** How a cart line from the list stands now, as a short note beside it. */
+function listLineNote(item: CartItem): string {
+  const planned = cartOrigins.get(item.id);
+  if (planned === undefined) return "";
+  const status = listLineStatus(planned, model.lists.flatMap(l => l.items));
+  if (status === "bought") return ' · <strong class="error-inline">na popisu već kupljeno</strong>';
+  if (status === "gone") return ' · <strong class="error-inline">više nije na popisu</strong>';
+  if (cartTaken.has(item.id)) return "";
+  const store = purchaseStore();
+  const listed = model.lists.flatMap(l => l.items).find(i => i.id === planned);
+  const key = storeKey(listed?.store_name);
+  if (store && key && key !== storeKey(store.name)) return ` · <strong class="error-inline">na popisu za ${escapeHtml(listed!.store_name)}</strong>`;
+  return " · s popisa";
+}
+
+/**
+ * List lines still waiting in the cart follow the list as it is now: its amount, and
+ * a price for the store of the purchase — the planned one when the item was planned
+ * for that store or for none, else the last price there, else none. A price from
+ * another store is never carried over.
+ */
+async function syncWaitingLines(): Promise<void> {
+  const store = purchaseStore();
+  const items = new Map(model.lists.flatMap(l => l.items).map(i => [i.id, i]));
+  for (const line of [...model.cart]) {
+    const planned = cartOrigins.get(line.id);
+    const item = planned === undefined ? undefined : items.get(planned);
+    if (!item || item.checked || cartTaken.has(line.id)) continue;
+    const key = storeKey(item.store_name);
+    const price = !store ? line.unit_price_cents
+      : !key || key === storeKey(store.name) ? item.estimated_price_cents
+      : line.barcode ? parseEuroCents(await storePriceText(line.barcode)) ?? 0 : 0;
+    // The store may have changed while a price was read; the newer call settles it.
+    if (store && purchaseStore()?.id !== store.id) return;
+    model.cart = model.cart.map(l => l.id === line.id && !cartTaken.has(l.id)
+      ? { ...withPrice({ ...l, quantity: item.quantity, unit: item.unit }, price) } : l);
+  }
+}
+
 /** Redraws the page where the user is; a plain render starts at the top. */
 function renderInPlace(): void {
   const top = document.querySelector(".main-content")?.scrollTop ?? 0;
@@ -456,35 +656,77 @@ const finishedNote = (names: readonly string[]) => names.map(name => ` Popis „
  * Puts what is left to buy in one store (without a group, on the whole list) into
  * the cart and opens the purchase for that store. One purchase is one store.
  */
-async function startShopping(list: ShoppingList, group: StoreGroup | null): Promise<void> {
-  const current = activeStore();
-  if (group?.key && model.cart.length && current && storeKey(current.name) !== group.key) {
-    showToast(`U košarici su još artikli za trgovinu ${current.name}. Spremi taj račun ili isprazni košaricu pa kreni dalje.`);
+/**
+ * Where a purchase from this list can happen: stores with items left first, then the
+ * user's other stores. Each own store is its own choice, also two of one chain.
+ */
+function shopOptions(list: ShoppingList): { key: string; label: string; left: number; storeId: number | null }[] {
+  const options: { key: string; label: string; left: number; storeId: number | null }[] = [];
+  for (const group of storesLeft(list.items)) {
+    const own = model.stores.filter(store => storeKey(store.name) === group.key);
+    if (!own.length) options.push({ key: group.key, label: group.label, left: group.remaining, storeId: null });
+    for (const store of own) options.push({ key: group.key, label: store.name, left: group.remaining, storeId: store.id });
+  }
+  for (const store of model.stores) {
+    if (!options.some(o => o.storeId === store.id)) options.push({ key: storeKey(store.name), label: store.name, left: 0, storeId: store.id });
+  }
+  return options;
+}
+
+/**
+ * Puts into the cart what is left to buy in one store (its items and those without
+ * a store; in a store the list does not name, everything left) and opens the
+ * purchase there. One purchase is one store and one receipt.
+ */
+async function startShopping(listId: number, key: string | null, label = "", storeId: number | null = null): Promise<void> {
+  shopChooserListId = null;
+  // The list as it is now: a family member may have bought or added something meanwhile.
+  model.lists = await listShoppingLists().catch(() => model.lists);
+  const list = model.lists.find(l => l.id === listId);
+  if (!list) { render(); showToast("Taj popis više ne postoji."); return; }
+  const current = purchaseStore();
+  if (model.cart.length && current && key && storeKey(current.name) !== key) {
+    model.tab = "kosarica";
+    render();
+    showToast(`U košarici su još artikli za trgovinu ${current.name}. Spremi taj račun ili isprazni košaricu (gumb ispod košarice) pa kreni dalje.`);
     return;
   }
-  let store = group?.key ? storeForGroup(model.stores, group.key) : model.stores.find(s => s.id === list.store_id);
+  let store = storeId !== null ? model.stores.find(s => s.id === storeId)
+    : key ? (current && storeKey(current.name) === key ? current : storeForGroup(model.stores, key))
+    : model.stores.find(s => s.id === list.store_id);
   let added = "";
-  if (group?.key && !store) {
+  if (key && !store) {
     // A receipt needs one of the user's own stores; a chain known only from a price list is not one yet.
     try {
-      store = await addStore(group.label, "", "#1768D1");
+      store = await addStore(label, "", "#1768D1");
       model.stores = await listStores();
-      added = ` Trgovina ${group.label} dodana je među tvoje trgovine.`;
+      added = ` Trgovina ${label} dodana je među tvoje trgovine.`;
     } catch (error) {
-      showToast(`Trgovina ${group.label} nije dodana, pa kupnja nije otvorena: ${error}`);
+      showToast(`Trgovina ${label} nije dodana, pa kupnja nije otvorena: ${error}`);
       return;
     }
   }
+  const planned = key && !storesLeft(list.items).some(g => g.key === key) ? null : key;
   const inCart = new Set(model.cart.flatMap(line => cartOrigins.get(line.id) ?? []));
-  const lines = cartLinesFor(group ? group.items : list.items, inCart, () => crypto.randomUUID());
+  const wanted = itemsForPurchase(list.items, planned).filter(item => !removedFromCart.has(item.id));
+  const lines = cartLinesFor(wanted, inCart, () => crypto.randomUUID());
   for (const line of lines) {
     model.cart.push(line.item);
     cartOrigins.set(line.item.id, line.plannedId);
   }
   if (store) model.selectedStoreId = store.id;
+  await syncWaitingLines();
+  if (model.tab !== "kosarica") leavePage("kosarica");
   model.tab = "kosarica";
   render();
-  showToast((lines.length ? `Dodano u košaricu: ${countItems(lines.length)}${group?.key && store ? ` za trgovinu ${store.name}` : ""}.` : "Ti su artikli već u košarici.") + added);
+  const left = wanted.filter(item => !item.checked).length;
+  const what = lines.length ? `Dodano u košaricu: ${countItems(lines.length)}.`
+    : left ? "Artikli s popisa već su u košarici."
+    : "S popisa nema ničega za ovu kupnju; dodaj artikle skeniranjem ili upisom.";
+  const anywhere = key && planned === null && lines.length && storesLeft(list.items).length ? ` ${label || store?.name} nema svojih artikala na popisu, pa su u košarici svi preostali.` : "";
+  const skipped = removedFromCart.size ? " Artikli koje si maknuo iz košarice ostali su vani." : "";
+  const where = store ? ` Kupnja u trgovini ${store.name}.` : " Odaberi trgovinu kupnje na vrhu.";
+  showToast(what + anywhere + skipped + where + added);
 }
 
 /**
@@ -492,6 +734,8 @@ async function startShopping(list: ShoppingList, group: StoreGroup | null): Prom
  * how many could not be (removed meanwhile, or a list this device may no longer write).
  */
 async function markBought(plannedIds: readonly number[]): Promise<{ marked: number; failed: number }> {
+  // Fresh lists: an item a family member removed or ticked meanwhile is not marked again.
+  model.lists = await listShoppingLists().catch(() => model.lists);
   const open = new Set(model.lists.flatMap(l => l.items).filter(i => !i.checked).map(i => i.id));
   let marked = 0, failed = 0;
   for (const id of plannedIds) {
@@ -504,10 +748,10 @@ async function markBought(plannedIds: readonly number[]): Promise<{ marked: numb
 
 function renderPregled(): string {
   const total = cartTotalCents();
-  const store = activeStore();
+  const store = purchaseStore();
   const lastReceipt = model.receipts[0];
   const hasReceipt = model.receiptTotalInput.trim().length > 0;
-  const diff = total - parseEuroToCents(model.receiptTotalInput);
+  const diff = total - (typedReceiptCents() ?? 0);
   return `${pageHeader("Vaša kupnja na jednom mjestu", "Popisi, košarica i spremljeni računi — na vašim uređajima.",
     '<button class="btn btn-outline" data-goto="kosarica">Otvori kupnju</button>')}
     <section class="card overview-card">
@@ -532,42 +776,65 @@ function unitOptions(unit: Unit): string {
   return (["kom", "kg", "g", "l", "ml"] as Unit[]).map(u => `<option value="${u}" ${unit === u ? "selected" : ""}>${u === "l" ? "L" : u}</option>`).join("");
 }
 
+/** Open list items for this purchase that are not in the cart (added meanwhile, maybe at home), per list. */
+function moreFromLists(): { listId: number; name: string; count: number }[] {
+  const store = purchaseStore();
+  if (!store) return [];
+  const inCart = new Set(model.cart.flatMap(line => cartOrigins.get(line.id) ?? []));
+  const lists = model.lists.filter(list => list.items.some(item => inCart.has(item.id)));
+  return lists.map(list => ({
+    listId: list.id, name: list.name,
+    count: itemsForPurchase(list.items, storesLeft(list.items).some(g => g.key === storeKey(store.name)) ? storeKey(store.name) : null)
+      .filter(item => !item.checked && !inCart.has(item.id) && !removedFromCart.has(item.id)).length,
+  })).filter(entry => entry.count > 0);
+}
+
 function renderKosarica(): string {
   const total = cartTotalCents();
-  const diff = total - parseEuroToCents(model.receiptTotalInput);
-  const hasReceipt = model.receiptTotalInput.trim().length > 0;
-  const storeSelect = `<select id="cart-store-select" aria-label="Trgovina za kupnju">${model.stores.length ? model.stores.map(s => `<option value="${s.id}" ${s.id === model.selectedStoreId ? "selected" : ""}>${escapeHtml(s.name)}</option>`).join("") : '<option value="">Dodajte trgovinu</option>'}</select>`;
-  return `${pageHeader("Kupnja", "Dodajte artikle i na blagajni usporedite unesene iznose.", storeSelect)}
+  const store = purchaseStore();
+  const storeSelect = `<select id="cart-store-select" aria-label="Trgovina kupnje">${store ? "" : `<option value="" selected>${model.stores.length ? "Odaberi trgovinu" : "Nema trgovina"}</option>`}${model.stores.map(s => `<option value="${s.id}" ${s.id === model.selectedStoreId ? "selected" : ""}>${escapeHtml(s.name)}</option>`).join("")}</select>`;
+  const unpriced = model.cart.filter(item => !item.unit_price_cents).length;
+  const doubtful = model.cart.filter(item => listLineNote(item).includes("error-inline")).length;
+  const saveHint = !model.cart.length ? "" : !model.stores.length ? '<p class="item-sub">Za račun treba trgovina. <button class="text-button" type="button" data-qf-setup>Dodaj trgovinu</button></p>'
+    : !store ? '<p class="item-sub">Odaberi trgovinu kupnje na vrhu stranice.</p>' : "";
+  return `${pageHeader("Kupnja", "Dodaj artikle i na blagajni usporedi iznos.", storeSelect)}
     <section class="card cart-entry no-print" aria-label="Dodaj artikl u košaricu">
       <button class="btn btn-primary scan-button" id="btn-camera-scan">${icon("scan")} Skeniraj barkod</button>
       <div class="cart-inputs">
         <label class="field field-barcode">Barkod<input id="inp-barcode" value="${escapeHtml(model.draftBarcode)}" placeholder="EAN barkod" inputmode="numeric" /></label>
         <label class="field field-name">Naziv artikla<input id="inp-name" value="${escapeHtml(model.draftName)}" placeholder="Naziv artikla" /></label>
-        <label class="field field-qty">Količina<input id="inp-qty" type="number" min="0.001" step="0.001" value="${escapeHtml(model.draftQty)}" /></label>
+        <label class="field field-qty">Količina<input id="inp-qty" inputmode="decimal" value="${escapeHtml(model.draftQty)}" /></label>
         <label class="field field-unit">Jedinica<select id="inp-unit">${unitOptions(model.draftUnit)}</select></label>
         <label class="field field-price">Cijena (€)<input id="inp-price" inputmode="decimal" value="${escapeHtml(model.draftPrice)}" placeholder="0,00" /></label>
       </div>
+      <div id="quick-find-slot" aria-live="polite">${quickFindHtml()}</div>
       <button class="btn btn-outline add-cart-button" id="btn-add-cart">${icon("plus")} Dodaj u košaricu</button>
-      <div class="entry-tools"><button class="text-button" id="btn-online-lookup">Dohvati naziv po barkodu</button><button class="text-button" data-toggle-retail>Pretraži cjenik trgovine</button></div>
+      <div class="entry-tools"><button class="text-button" id="btn-online-lookup">Dohvati naziv po barkodu</button></div>
     </section>
+    ${moreFromLists().map(m => `<section class="card no-print more-from-list" role="status"><p>Na popisu „${escapeHtml(m.name)}” ima još ${countItems(m.count)} za ovu kupnju.</p><button class="btn btn-outline" type="button" data-shop-more="${m.listId}">Dodaj u košaricu</button></section>`).join("")}
     <div class="cart-layout">
       <section class="card basket-items" aria-label="Stavke u košarici">
-        ${model.cart.length === 0 ? `<div class="empty-state">${icon("kosarica")}<h2>Košarica je prazna</h2><p>Skenirajte barkod ili unesite prvi artikl.</p>${!model.stores.length ? '<button class="btn btn-outline" data-goto="trgovine">Dodaj trgovinu</button>' : ""}</div>` : model.cart.map(item => {
+        ${model.cart.length === 0 ? `<div class="empty-state">${icon("kosarica")}<h2>Košarica je prazna</h2><p>Skeniraj barkod ili upiši prvi artikl.</p>${!model.stores.length ? '<button class="btn btn-outline" type="button" data-qf-setup>Dodaj trgovinu</button>' : ""}</div>` : model.cart.map(item => {
           const img = sanitizeImageUrl(item.image_data_url);
           return `<div class="basket-row">
             ${img ? `<div class="item-thumb"><img src="${escapeHtml(img)}" alt="" /></div>` : ""}
-            <div class="item-copy"><div class="item-title">${escapeHtml(item.name)}</div><div class="item-sub">${formatQuantity(item.quantity)} ${item.unit === "l" ? "L" : item.unit} × ${escapeHtml(formatCents(item.unit_price_cents))}${item.unit === "g" || item.unit === "kg" ? "/kg" : item.unit === "ml" || item.unit === "l" ? "/L" : ""}</div></div>
+            <div class="item-copy"><div class="item-title">${escapeHtml(item.name)}</div><div class="item-sub">${formatQuantity(item.quantity)} ${item.unit === "l" ? "L" : item.unit} × ${item.unit_price_cents ? `${escapeHtml(formatCents(item.unit_price_cents))}${item.unit === "g" || item.unit === "kg" ? "/kg" : item.unit === "ml" || item.unit === "l" ? "/L" : ""}` : '<strong class="error-inline">bez cijene</strong>'}${listLineNote(item)}</div>${pairQuestion(item)}</div>
             <button class="text-button cart-edit-trigger" data-edit-cart="${escapeHtml(item.id)}" aria-label="Uredi količinu i cijenu za ${escapeHtml(item.name)}">${escapeHtml(formatCents(item.total_cents))}<span>Uredi</span></button>
-            <button class="icon-button btn-danger-ghost no-print" data-remove-cart="${escapeHtml(item.id)}" aria-label="Ukloni ${escapeHtml(item.name)}">${icon("close")}</button>
+            <button class="icon-button btn-danger-ghost no-print" data-remove-cart="${escapeHtml(item.id)}" aria-label="Ukloni ${escapeHtml(item.name)}" ${receiptSaving ? "disabled" : ""}>${icon("close")}</button>
           </div>`;
         }).join("")}
       </section>
       <section class="card checkout-card" aria-label="Provjera računa">
         <div class="row space-between"><span class="item-sub">Ukupno u košarici</span><strong class="checkout-total">${escapeHtml(formatCents(total))}</strong></div>
         <label class="receipt-input"><span>Iznos računa</span><input id="inp-receipt-total" inputmode="decimal" value="${escapeHtml(model.receiptTotalInput)}" placeholder="0,00 €" /></label>
-        ${hasReceipt ? `<div class="match-status ${diff === 0 ? "matched" : "unmatched"}" role="status">${diff === 0 ? "Zbroj se podudara · razlika 0,00 €" : `Razlika: ${escapeHtml(formatCents(diff))}`}</div>` : '<p class="item-sub">Unesite iznos s računa za usporedbu.</p>'}
-        <button class="btn btn-primary no-print" id="btn-save-receipt" ${!model.cart.length || !model.stores.length ? "disabled" : ""}>Spremi račun</button>
-        <p class="caption">Uspoređuju se uneseni iznosi.</p>
+        <div id="receipt-match">${receiptMatchHtml()}</div>
+        ${doubtful ? `<p class="item-sub error-inline">${doubtful === 1 ? "Jedan artikl u košarici je" : `${doubtful} artikla u košarici su`} na popisu već kupljen, maknut ili za drugu trgovinu. Makni ga ako ga nisi uzeo; inače ide na račun.</p>` : ""}
+        ${unpriced ? `<p class="item-sub">${unpriced === 1 ? "Jedan artikl nema cijenu" : `${unpriced} artikla nemaju cijenu`}; upiši je preko Uredi da zbroj bude točan.</p>` : ""}
+        <button class="btn btn-primary no-print" id="btn-save-receipt" ${!model.cart.length || !store || receiptSaving ? "disabled" : ""}>${receiptSaving ? "Spremam…" : store ? `Spremi račun · ${escapeHtml(store.name)}` : "Spremi račun"}</button>
+        ${saveHint}
+        ${model.cart.length ? confirmEmptyCart
+          ? `<div class="delete-confirm no-print" role="alert"><p>Isprazniti košaricu? Artikli s popisa ostaju nekupljeni.</p><div class="row-wrap"><button class="btn btn-danger" id="btn-empty-cart-confirm">Isprazni</button><button class="btn btn-outline" id="btn-empty-cart-cancel">Odustani</button></div></div>`
+          : '<button class="text-button btn-danger-ghost no-print" id="btn-empty-cart">Isprazni košaricu</button>' : ""}
         <div class="row-wrap no-print"><button class="text-button" id="btn-print-receipt">Ispis</button><button class="text-button" id="btn-export-excel" ${model.cart.length ? "" : "disabled"}>Izvezi u Excel</button></div>
       </section>
     </div>`;
@@ -578,11 +845,34 @@ function canShareLists(): boolean {
   return model.pairStatus?.can_admit ?? model.canShareLists;
 }
 
+/** Questions left open on a page do not wait for the user on the next visit. */
+function leavePage(nextTab: Tab): void {
+  resetQuickFind();
+  confirmEmptyCart = false;
+  confirmRemoveStore = null;
+  shopChooserListId = null;
+  if (nextTab !== "trgovine") branchSetupReturnTab = null;
+}
+
+/** In Kupnja the suggestions go into the cart; elsewhere onto the open list. */
+const quickFindForCart = () => model.tab === "kosarica";
+
+/** The saved branches searched: all of them for a list, only the purchase store's for the cart. */
+function quickFindBranches(): HomeBranch[] {
+  if (!quickFindForCart()) return homeBranches;
+  const store = purchaseStore();
+  const branch = store ? homeBranchFor(store.name, homeBranches) : undefined;
+  return branch ? [branch] : [];
+}
+
 function quickFindHtml(): string {
+  const store = purchaseStore();
   return renderQuickFind(quickFind, {
     local: matchLocalProducts(model.products, quickFind.query),
-    home: homeBranches,
+    home: quickFindBranches(),
     escape: escapeHtml,
+    // A purchase in a shop without a public price list has nothing to search.
+    offerSetup: !quickFindForCart() || !!(store && chainForStoreName(store.name)),
   });
 }
 
@@ -603,7 +893,7 @@ function resetQuickFind(): void {
 /** Looks the typed name up in the saved branches once the user stops typing. */
 function scheduleQuickSearch(): void {
   window.clearTimeout(quickFindTimer);
-  if (!homeBranches.length || quickFind.query.trim().length < 2) return;
+  if (!quickFindBranches().length || quickFind.query.trim().length < 2) return;
   quickFindTimer = window.setTimeout(() => void runQuickSearch(), 600);
 }
 
@@ -614,7 +904,8 @@ async function runQuickSearch(): Promise<void> {
   Object.assign(quickFind, { busy: true, error: "", results: null });
   refreshQuickFind();
   // One search at a time, so a price list that is still downloading is not fetched twice.
-  const run = quickFindRunning.then(() => seq === quickFindSeq ? retailSearchHome(query, null) : null);
+  const chains = quickFindForCart() ? quickFindBranches().map(b => b.chain) : null;
+  const run = quickFindRunning.then(() => seq === quickFindSeq ? retailSearchHome(query, chains) : null);
   quickFindRunning = run.catch(() => null);
   try {
     const results = await run;
@@ -631,41 +922,109 @@ async function runQuickSearch(): Promise<void> {
   }
 }
 
-async function addSuggestedItem(item: { barcode: string | null; name: string; unit: Unit; priceCents: number; storeName: string }, toast: string): Promise<void> {
+async function addSuggestedItem(item: { barcode: string | null; name: string; unit: Unit; priceCents: number; storeName: string; unitPriceCents?: number | null; basis?: string | null }, toast: string): Promise<void> {
   const list = currentList();
-  if (!list) return;
+  if (!list || addingPlanned) return;
+  // A quantity typed under "Količina, cijena i trgovina" holds for the picked article too;
+  // a weight only with a price per kg, never multiplied by a package price.
+  const typed = parseQuantity(model.draftPlanQty);
+  const custom = typed !== null && (typed !== 1 || model.draftPlanUnit !== "kom");
+  const sold = item.basis && item.unit !== "kom" ? { quantity: 1, unit: item.unit } : null;
+  const amount = item.basis !== undefined
+    ? offerAmount(custom ? { quantity: typed, unit: model.draftPlanUnit } : sold, { priceCents: item.priceCents, unitPriceCents: item.unitPriceCents ?? null, basis: item.basis ?? null })
+    : { quantity: custom ? typed : 1, unit: custom ? model.draftPlanUnit : item.unit, priceCents: item.priceCents };
+  addingPlanned = true;
   try {
-    await addPlannedItem({ listId: list.id, barcode: item.barcode, name: item.name, quantity: 1, unit: item.unit, estimatedPriceCents: item.priceCents, storeName: item.storeName });
+    await addPlannedItem({ listId: list.id, barcode: item.barcode, name: item.name, quantity: amount.quantity, unit: amount.unit, estimatedPriceCents: amount.priceCents, storeName: item.storeName });
   } catch (error) {
-    showToast(`Artikl nije dodan: ${error}`);
+    addingPlanned = false;
+    showToast(`${item.name} nije dodan na popis: ${error}`);
     return;
   }
+  if (custom && amount.unit !== model.draftPlanUnit) toast += ` ${item.name} se prodaje na komad, pa je dodan ${formatQuantity(amount.quantity)} kom.`;
   resetQuickFind();
-  model.draftPlanName = "";
-  model.lists = await listShoppingLists();
+  Object.assign(model, { draftPlanName: "", draftPlanQty: "1", draftPlanUnit: "kom", draftPlanPrice: "" });
+  model.lists = await listShoppingLists().catch(() => model.lists);
+  addingPlanned = false;
   render();
   document.getElementById("inp-plan-name")?.focus();
   showToast(toast);
 }
 
+/** A suggestion tapped in Kupnja: into the cart, or into the fields when its price is unknown. */
+function addToCartFromSuggestion(item: { barcode: string; name: string; unit: Unit; priceCents: number; image: string | null; unitPriceCents?: number | null; basis?: string | null }): void {
+  if (receiptSaving) return showToast("Račun se upravo sprema; dodaj artikl za trenutak.");
+  resetQuickFind();
+  if (!item.priceCents) {
+    Object.assign(model, { draftBarcode: item.barcode, draftName: item.name, draftUnit: item.unit, draftQty: "1", draftPrice: "" });
+    cartAmountTyped = false;
+    render();
+    document.getElementById("inp-price")?.focus();
+    showToast(`Upiši cijenu za ${item.name} pa dodaj u košaricu.`);
+    return;
+  }
+  const typed = cartAmountTyped ? parseQuantity(model.draftQty) : null;
+  // On a list line still waiting, its planned amount decides which price fits (per kg or per piece).
+  const planned = typed === null ? matchCartLine(cartState(), { barcode: item.barcode, name: item.name, quantity: 1, unit: item.unit, priceCents: 0, image: null }) : undefined;
+  const plan = planned && cartOrigins.has(planned.id) && !cartTaken.has(planned.id) ? { quantity: planned.quantity, unit: planned.unit }
+    // An own article sold per kg or L counts one kg or L, not one piece at the price per kg.
+    : item.basis && item.unit !== "kom" ? { quantity: 1, unit: item.unit } : null;
+  const amount = item.basis !== undefined
+    ? offerAmount(typed === null ? plan : { quantity: typed, unit: model.draftUnit }, { priceCents: item.priceCents, unitPriceCents: item.unitPriceCents ?? null, basis: item.basis ?? null })
+    : { quantity: typed ?? 1, unit: typed === null ? item.unit : model.draftUnit, priceCents: item.priceCents };
+  const typedUnit = model.draftUnit;
+  const note = addCartLine({ barcode: item.barcode, name: item.name, quantity: amount.quantity, unit: amount.unit, priceCents: amount.priceCents, image: item.image }, typed !== null);
+  // A typed amount on a new line of the user's own is a change that pairing must keep.
+  const own = !note && typed !== null ? model.cart[model.cart.length - 1] : undefined;
+  if (own && !cartOrigins.has(own.id)) cartTaken.add(own.id);
+  const piece = typed !== null && amount.unit !== typedUnit ? ` ${item.name} se prodaje na komad, pa je dodan ${formatQuantity(amount.quantity)} kom.` : "";
+  cartAmountTyped = false;
+  Object.assign(model, { draftName: "", draftBarcode: "", draftPrice: "", draftQty: "1", draftUnit: "kom" });
+  renderInPlace();
+  document.getElementById("inp-name")?.focus();
+  showToast((note || `U košarici: ${item.name} · ${formatQuantity(amount.quantity)} ${amount.unit === "l" ? "L" : amount.unit} po ${formatCents(amount.priceCents)}`) + piece);
+}
+
 function bindQuickFind(): void {
   document.querySelectorAll<HTMLButtonElement>("[data-qf-setup]").forEach(button => {
-    button.onclick = () => { branchSetup.open = true; render(); document.getElementById("branch-place")?.focus(); };
+    button.onclick = () => {
+      const from = model.tab === "kosarica" ? "kosarica" : "planer";
+      const typed = from === "kosarica" ? model.draftName : model.draftPlanName;
+      leavePage("trgovine");
+      branchSetupReturnTab = from;
+      if (from === "kosarica") model.draftName = typed; else model.draftPlanName = typed;
+      model.tab = "trgovine";
+      render();
+      document.getElementById("branch-setup")?.scrollIntoView({ block: "start" });
+      document.getElementById("branch-place")?.focus();
+    };
   });
   document.querySelectorAll<HTMLButtonElement>("[data-qf-local]").forEach(button => {
     button.onclick = () => {
       const product = model.products.find(p => p.barcode === button.dataset.qfLocal);
       if (!product) return;
+      const basis = ["kg", "g"].includes(product.default_unit) ? "kg" : ["l", "ml"].includes(product.default_unit) ? "L" : null;
+      if (quickFindForCart()) {
+        void storePriceText(product.barcode).then(price => {
+          const cents = parseEuroCents(price) ?? 0;
+          addToCartFromSuggestion({ barcode: product.barcode, name: product.name, unit: product.default_unit, priceCents: cents, image: product.image_data_url ?? null, unitPriceCents: basis ? cents : null, basis });
+        });
+        return;
+      }
       const where = product.last_store_name ? ` · ${product.last_store_name} ${formatCents(product.last_price_cents)}` : "";
       // The store is the one the remembered price comes from; without a price there is none to name.
-      void addSuggestedItem({ barcode: product.barcode, name: product.name, unit: product.default_unit, priceCents: product.last_price_cents, storeName: product.last_price_cents ? product.last_store_name : "" }, `Dodano: ${product.name}${where}`);
+      void addSuggestedItem({ barcode: product.barcode, name: product.name, unit: product.default_unit, priceCents: product.last_price_cents, storeName: product.last_price_cents ? product.last_store_name : "", unitPriceCents: basis ? product.last_price_cents : null, basis }, `Dodano: ${product.name}${where}`);
     };
   });
   document.querySelectorAll<HTMLButtonElement>("[data-qf-offer]").forEach(button => {
     button.onclick = () => {
       const offer = quickFind.results ? rankOffers(quickFind.results)[Number(button.dataset.qfOffer)] : undefined;
       if (!offer) return;
-      void addSuggestedItem({ barcode: offer.product.barcode, name: offer.product.name, unit: "kom", priceCents: offer.priceCents, storeName: chainName(offer.chain) }, formatOfferToast(offer));
+      if (quickFindForCart()) {
+        addToCartFromSuggestion({ barcode: offer.product.barcode ?? "", name: offer.product.name, unit: "kom", priceCents: offer.priceCents, image: null, unitPriceCents: offer.unitPriceCents, basis: offer.product.unit_basis ?? null });
+        return;
+      }
+      void addSuggestedItem({ barcode: offer.product.barcode, name: offer.product.name, unit: "kom", priceCents: offer.priceCents, storeName: chainName(offer.chain), unitPriceCents: offer.unitPriceCents, basis: offer.product.unit_basis ?? null }, formatOfferToast(offer));
     };
   });
 }
@@ -676,9 +1035,24 @@ function renderSetup(): void {
   document.getElementById("branch-setup")?.scrollIntoView({ block: "nearest" });
 }
 
+/**
+ * A saved branch becomes one of the user's stores, so it is offered for lists,
+ * purchases and receipts across the app. Returns a note for the toast.
+ */
+async function addStoresForBranches(): Promise<string> {
+  const missing = chainsWithoutStore(model.stores, homeBranches);
+  if (!missing.length) return "";
+  const failed: string[] = [];
+  for (const chain of missing) {
+    const branch = homeBranches.find(h => h.chain === chain);
+    try { await addStore(chainName(chain), branch ? branchName(branch.label) : "", "#1768D1"); }
+    catch { failed.push(chainName(chain)); }
+  }
+  model.stores = await listStores();
+  return failed.length ? ` Nisu dodane među trgovine: ${failed.join(", ")}. Dodaj ih ručno ispod.` : "";
+}
+
 function bindBranchSetup(): void {
-  const close = document.querySelector<HTMLButtonElement>("[data-branch-close]");
-  if (close) close.onclick = () => { branchSetup.open = false; render(); };
   const form = document.getElementById("branch-place-form") as HTMLFormElement | null;
   const place = document.getElementById("branch-place") as HTMLInputElement | null;
   if (place) place.oninput = () => { branchSetup.place = place.value; };
@@ -696,8 +1070,11 @@ function bindBranchSetup(): void {
       finally { branchSetup.busy = false; }
     }
     if (branchSetup.all) {
-      branchSetup.picked = suggestPicks(branchSetup.all, branchSetup.place, homeBranches);
-      if (!Object.keys(branchSetup.picked).length) branchSetup.error = "Za to mjesto nije nađena nijedna poslovnica. Probaj drugi grad ili poštanski broj.";
+      // Chains the user already shops at (own stores) get their nearest branch picked in advance.
+      const ownChains = model.stores.map(st => chainForStoreName(st.name)).filter((c): c is string => !!c);
+      branchSetup.picked = suggestPicks(branchSetup.all, branchSetup.place, homeBranches, ownChains);
+      const near = branchesNear(branchSetup.all, branchSetup.place);
+      if (![...near.values()].some(sources => sources.length)) branchSetup.error = "Za to mjesto nije nađena nijedna poslovnica. Probaj drugi grad ili poštanski broj.";
     }
     renderSetup();
   };
@@ -707,24 +1084,71 @@ function bindBranchSetup(): void {
   const save = document.querySelector<HTMLButtonElement>("[data-branch-save]");
   if (save) save.onclick = async () => {
     const urls = Object.values(branchSetup.picked).filter(Boolean);
-    if (!urls.length || branchSetup.busy) return;
+    // "Ne koristim" for a chain already saved removes its branch.
+    const dropped = Object.entries(branchSetup.picked).filter(([chain, url]) => !url && homeBranches.some(h => h.chain === chain)).map(([chain]) => chain);
+    if ((!urls.length && !dropped.length) || branchSetup.busy) return;
     try {
-      homeBranches = await setRetailHomeBranches(urls);
-      Object.assign(branchSetup, { open: false, error: "", picked: {} });
+      for (const chain of dropped) homeBranches = await removeRetailHomeBranch(chain);
+      if (urls.length) homeBranches = await setRetailHomeBranches(urls);
+      Object.assign(branchSetup, { error: "", picked: {} });
+      const added = await addStoresForBranches();
+      keepPurchaseStore(model.stores);
+      const back = branchSetupReturnTab;
+      branchSetupReturnTab = null;
+      if (back) {
+        // Back where the stores were chosen from, and the typed name is looked up at once.
+        model.tab = back;
+        if (back === "kosarica" && !purchaseStore()) {
+          model.selectedStoreId = defaultStoreId(model.stores);
+          await syncWaitingLines();
+        }
+        resetQuickFind();
+        quickFind.query = back === "kosarica" ? model.draftName : model.draftPlanName;
+      }
       render();
-      showToast(`Spremljeno: ${homeBranches.map(h => chainName(h.chain)).join(", ")}.`);
-      scheduleQuickSearch();
-      document.getElementById("inp-plan-name")?.focus();
+      if (back) {
+        document.getElementById(back === "kosarica" ? "inp-name" : "inp-plan-name")?.focus();
+        scheduleQuickSearch();
+      }
+      showToast(homeBranches.length ? `Tvoje poslovnice: ${homeBranches.map(h => chainName(h.chain)).join(", ")}.${added}` : "Nema spremljenih poslovnica; cijene se neće tražiti same.");
     } catch (error) {
       branchSetup.error = `Poslovnice nisu spremljene: ${error}`;
       renderSetup();
     }
   };
-  document.querySelectorAll<HTMLButtonElement>("[data-branch-remove]").forEach(button => {
+  document.querySelectorAll<HTMLButtonElement>("[data-store-remove]").forEach(button => {
+    button.onclick = () => { confirmRemoveStore = button.dataset.storeRemove!; renderInPlace(); };
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-store-remove-cancel]").forEach(button => {
+    button.onclick = () => { confirmRemoveStore = null; renderInPlace(); };
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-store-remove-confirm]").forEach(button => {
     button.onclick = async () => {
-      try { homeBranches = await removeRetailHomeBranch(button.dataset.branchRemove!); }
-      catch (error) { showToast(`Poslovnica nije uklonjena: ${error}`); return; }
-      renderSetup();
+      const row = myStoreRows(model.stores, homeBranches).find(r => r.name === button.dataset.storeRemoveConfirm);
+      if (!row) return;
+      if (row.store && row.store.id === model.selectedStoreId && model.cart.length) {
+        confirmRemoveStore = null;
+        renderInPlace();
+        showToast(`U košarici je kupnja u trgovini ${row.name}. Spremi račun ili isprazni košaricu, pa makni trgovinu.`);
+        return;
+      }
+      button.disabled = true;
+      try {
+        if (row.branch) homeBranches = await removeRetailHomeBranch(row.branch.chain);
+        if (row.store) await archiveStore(row.store.sync_id);
+      } catch (error) {
+        homeBranches = await retailHomeBranches().catch(() => homeBranches);
+        model.stores = await listStores().catch(() => model.stores);
+        confirmRemoveStore = null;
+        renderInPlace();
+        showToast(`${row.name} nije do kraja maknut: ${error}`);
+        return;
+      }
+      model.stores = await listStores().catch(() => model.stores);
+      if (!model.stores.some(s => s.id === model.selectedStoreId)) model.selectedStoreId = model.cart.length ? 0 : defaultStoreId(model.stores);
+      confirmRemoveStore = null;
+      renderInPlace();
+      showToast(`${row.name} više nije među tvojim trgovinama. Spremljeni računi ostaju.`);
     };
   });
 }
@@ -765,24 +1189,23 @@ function renderPlaner(): string {
       ${canShareLists() ? `<label class="field shared-toggle"><span><input type="checkbox" id="chk-list-shared" ${model.draftNewListShared ? "checked" : ""} ${model.newListBusy ? "disabled" : ""} /> Zajednički popis</span><span class="item-sub">Vide ga i uređuju svi članovi obitelji i tvoji uređaji.</span></label>` : ""}
       <button class="btn btn-primary" id="btn-create-list" type="submit" ${model.newListBusy ? "disabled" : ""}>${model.newListBusy ? "Spremanje…" : "Kreiraj popis"}</button></form>
       ${model.newListError ? `<p class="error-inline" role="alert">${escapeHtml(model.newListError)}</p>` : ""}</section>` : ""}
-    ${list ? `<section class="card plan-add no-print"><div class="row"><input id="inp-plan-name" aria-label="Artikl za popis" value="${escapeHtml(model.draftPlanName)}" placeholder="Dodaj artikl na popis… (npr. linolada)" autocomplete="off" /><button class="btn btn-primary" id="btn-add-planned">Dodaj</button></div>
+    ${list ? `<section class="card plan-add no-print"><div class="row"><input id="inp-plan-name" aria-label="Artikl za popis" value="${escapeHtml(model.draftPlanName)}" placeholder="Traži ili upiši artikl… (npr. linolada)" autocomplete="off" /><button class="btn btn-primary" id="btn-add-planned">Dodaj</button></div>
       <div id="quick-find-slot" aria-live="polite">${quickFindHtml()}</div>
-      <details class="plan-details" ${model.draftPlanPrice || model.draftPlanQty !== "1" || model.draftPlanUnit !== "kom" || model.draftPlanStore !== null ? "open" : ""}><summary>Količina, cijena i trgovina</summary><div class="row-wrap">
-        <label class="field grow">Količina<input id="inp-plan-qty" type="number" min="0.001" step="0.001" value="${escapeHtml(model.draftPlanQty)}" /></label>
+      <details class="plan-details" id="plan-details" ${planDetailsOpen || model.draftPlanPrice || model.draftPlanQty !== "1" || model.draftPlanUnit !== "kom" || model.draftPlanStore !== null ? "open" : ""}><summary>Količina, cijena i trgovina</summary><div class="row-wrap">
+        <label class="field grow">Količina<input id="inp-plan-qty" inputmode="decimal" value="${escapeHtml(model.draftPlanQty)}" /></label>
         <label class="field grow">Jedinica<select id="inp-plan-unit">${unitOptions(model.draftPlanUnit)}</select></label>
         <label class="field grow">Cijena (€)<input id="inp-plan-price" inputmode="decimal" value="${escapeHtml(model.draftPlanPrice)}" placeholder="0,00" /></label>
         <label class="field grow">Trgovina<select id="inp-plan-store"><option value="">${NO_STORE_LABEL}</option>${planStoreChoices(list).map(name => `<option value="${escapeHtml(name)}" ${storeKey(name) === storeKey(planStore(list)) ? "selected" : ""}>${escapeHtml(name)}</option>`).join("")}</select></label>
       </div></details></section>
-      ${branchSetup.open ? renderBranchSetup(branchSetup, homeBranches, escapeHtml) : ""}
       <section class="card plan-progress"><div class="row space-between plan-title"><h2>${escapeHtml(list.name)}</h2>${(!list.shared || canShareLists()) && model.confirmDeleteListId !== list.id ? `<button class="text-button btn-danger-ghost no-print" id="btn-delete-list">Obriši popis</button>` : ""}</div>
       ${model.confirmDeleteListId === list.id ? `<div class="delete-confirm" id="delete-list-confirm" role="alert"><p>Sigurno obrisati „${escapeHtml(list.name)}”?${list.shared ? " Nestat će i svim članovima obitelji." : ""}</p><div class="row-wrap"><button class="btn btn-danger" id="btn-delete-list-confirm">Obriši popis</button><button class="btn btn-outline" id="btn-delete-list-cancel">Odustani</button></div></div>` : ""}
       <div class="row space-between"><span class="item-sub">${isListDone(items) ? "Sve je kupljeno · popis je završen" : `${checked} od ${items.length} kupljeno`}</span><strong class="item-price">${escapeHtml(formatCents(total))}</strong></div><div class="progress-track" role="progressbar" aria-label="Kupljeni artikli" aria-valuemin="0" aria-valuemax="${Math.max(items.length, 1)}" aria-valuenow="${checked}"><div class="progress-fill" style="width:${items.length ? checked / items.length * 100 : 0}%"></div></div></section>
       <div class="plan-layout"><section class="card plan-items" aria-label="Stavke popisa ${escapeHtml(list.name)}">
-        ${items.length ? renderPlanItems(items, escapeHtml, icon("close")) : '<div class="empty-state"><h2>Što trebate kupiti?</h2><p>Dodajte prvi artikl na ovaj popis.</p></div>'}
+        ${items.length ? renderPlanItems(items, escapeHtml) : '<div class="empty-state"><h2>Što trebate kupiti?</h2><p>Dodajte prvi artikl na ovaj popis.</p></div>'}
       </section><section class="card plan-summary"><div class="row space-between"><span class="item-sub">Preostalo · ${remaining.length} artikala</span><strong class="checkout-total">${escapeHtml(formatCents(remainingTotal))}</strong></div>
-        ${groupByStore(items).some(g => g.key)
-          ? `<p class="item-sub">„Kupujem ovdje” stavlja u košaricu artikle te trgovine. Spremljen račun ih označi kupljenima.</p>`
-          : `<button class="btn btn-primary" id="btn-transfer-cart" ${remaining.length ? "" : "disabled"}>Kreni u kupnju</button><p class="item-sub">Preostali artikli idu u košaricu. Spremljen račun ih označi kupljenima.</p>`}<button class="text-button" data-goto="cijene">Usporedi cijene popisa →</button>
+        <button class="btn btn-primary" id="btn-transfer-cart" ${remaining.length ? "" : "disabled"} aria-expanded="${shopChooserListId === list.id}">Kreni u kupnju</button>
+        ${shopChooserListId === list.id ? `<div class="shop-chooser" role="group" aria-label="U kojoj si trgovini?"><p class="item-sub">U kojoj si trgovini?</p><div class="row-wrap">${shopOptions(list).map(o => `<button class="btn btn-outline" type="button" data-shop-at="${escapeHtml(o.key)}" data-shop-label="${escapeHtml(o.label)}" data-shop-store="${o.storeId ?? ""}">${escapeHtml(o.label)}${o.left ? ` · ${o.left}` : ""}</button>`).join("")}</div>${model.stores.length ? "" : `<form id="shop-new-store" class="row-wrap"><input id="shop-new-store-name" aria-label="Naziv trgovine" placeholder="Naziv trgovine, npr. Konzum" style="flex:1 1 180px;" value="${escapeHtml(shopNewStoreName)}" /><button class="btn btn-primary" type="submit">Kreni</button></form>`}</div>` : ""}
+        <p class="item-sub">${storesLeft(items).length ? "U košaricu idu artikli te trgovine i oni bez trgovine." : "Preostali artikli idu u košaricu."} Spremljen račun ih označi kupljenima.</p><button class="text-button" data-goto="cijene">Usporedi cijene popisa →</button>
         <button class="text-button no-print" id="btn-export-list" ${items.length ? "" : "disabled"}>Izvezi u Excel</button>
         ${canShareLists() ? `<button class="text-button no-print" id="btn-toggle-shared" ${model.shareBusy ? "disabled" : ""}>${list.shared ? "Prestani dijeliti" : "Podijeli s obitelji"}</button><p class="item-sub">${list.shared ? "Popis vide i uređuju svi članovi obitelji. Ako prestaneš dijeliti, vraća se među tvoje privatne popise sa svim artiklima." : "Popis će vidjeti i uređivati svi članovi obitelji."}</p>` : ""}
       </section></div>` : `<section class="card empty-state">${icon("planer")}<h2>Vaš prvi popis za kupnju</h2><p>Odaberite Novi popis i zapišite što trebate.</p></section>`}`;
@@ -809,7 +1232,7 @@ function renderReceipts(): string {
   return `${pageHeader("Računi", "Povijest kupnje i spremljene stavke na jednom mjestu.", `<button class="btn btn-outline no-print" id="btn-export-receipts" ${receipts.length ? "" : "disabled"}>Izvezi u Excel</button>`)}
     <div class="receipt-filters no-print"><input id="receipt-search" aria-label="Pretraži račune" placeholder="Trgovina, artikl ili datum…" value="${escapeHtml(model.receiptSearch)}" /><select id="receipt-store" aria-label="Filtriraj račune po trgovini"><option value="">Sve trgovine</option>${[...new Set(model.receipts.map(r => r.store_name))].map(name => `<option ${model.receiptStore === name ? "selected" : ""} value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join("")}</select></div>
     <section class="card receipt-summary"><div><span class="item-sub">${receipts.length} spremljenih računa${query || model.receiptStore ? " u odabiru" : ""}</span><div class="big-stat">${escapeHtml(formatCents(total))}</div></div><p class="item-sub">Zbroj unesenih iznosa računa.</p></section>
-    <div class="receipt-list">${receipts.length ? receipts.map(r => `<button class="card receipt-card" data-receipt-id="${r.id}"><div class="receipt-icon">${icon("racuni")}</div><div class="item-copy"><strong>${escapeHtml(r.store_name)}</strong><span class="item-sub">${escapeHtml(formatDate(r.created_at))} · ${r.items.length} stavki</span><span class="item-sub">${r.difference_cents === 0 ? "Zbroj se podudara" : `Razlika ${escapeHtml(formatCents(r.difference_cents))}`}</span></div><div class="receipt-amount"><strong>${escapeHtml(formatCents(r.receipt_total_cents))}</strong><span class="item-sub">Otvori račun →</span></div></button>`).join("") : `<section class="card empty-state">${icon("racuni")}<h2>${model.receipts.length ? "Nema računa za ovaj odabir" : "Još nema spremljenih računa"}</h2><p>${model.receipts.length ? "Promijenite pretragu ili trgovinu." : "Nakon kupnje spremite račun iz košarice."}</p><button class="btn btn-outline" data-goto="kosarica">Otvori kupnju</button></section>`}</div>`;
+    <div class="receipt-list">${receipts.length ? receipts.map(r => `<button class="card receipt-card" data-receipt-id="${r.id}"><div class="receipt-icon">${icon("racuni")}</div><div class="item-copy"><strong>${escapeHtml(r.store_name)}</strong><span class="item-sub">${escapeHtml(formatDate(r.created_at))} · ${r.items.length} stavki</span>${r.difference_cents === 0 ? "" : `<span class="item-sub">Razlika ${escapeHtml(formatCents(r.difference_cents))}</span>`}</div><div class="receipt-amount"><strong>${escapeHtml(formatCents(r.receipt_total_cents))}</strong><span class="item-sub">Otvori račun →</span></div></button>`).join("") : `<section class="card empty-state">${icon("racuni")}<h2>${model.receipts.length ? "Nema računa za ovaj odabir" : "Još nema spremljenih računa"}</h2><p>${model.receipts.length ? "Promijenite pretragu ili trgovinu." : "Nakon kupnje spremite račun iz košarice."}</p><button class="btn btn-outline" data-goto="kosarica">Otvori kupnju</button></section>`}</div>`;
 }
 
 function renderReceiptDialog(): string {
@@ -818,19 +1241,20 @@ function renderReceiptDialog(): string {
   return `<div class="modal-backdrop receipt-dialog"><section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="receipt-title"><div class="row space-between no-print"><span class="pill">SPREMLJEN RAČUN</span><button class="icon-button" data-close-dialog aria-label="Zatvori račun">${icon("close")}</button></div><div><h2 id="receipt-title">${escapeHtml(r.store_name)}</h2><p class="item-sub">${escapeHtml(formatDate(r.created_at))} · ${r.items.length} stavki</p></div>
     <div class="receipt-lines">${r.items.map(i => `<div class="basket-row"><div class="item-copy"><strong>${escapeHtml(i.name)}</strong><span class="item-sub">${formatQuantity(i.quantity)} ${i.unit === "l" ? "L" : i.unit} × ${escapeHtml(formatCents(i.unit_price_cents))}${["g", "kg"].includes(i.unit) ? "/kg" : ["l", "ml"].includes(i.unit) ? "/L" : ""}</span></div><strong>${escapeHtml(formatCents(i.total_cents))}</strong></div>`).join("")}</div>
     <dl class="receipt-totals"><div><dt>Zbroj stavki</dt><dd>${escapeHtml(formatCents(r.cart_total_cents))}</dd></div><div><dt>Iznos računa</dt><dd>${escapeHtml(formatCents(r.receipt_total_cents))}</dd></div><div><dt>Razlika</dt><dd>${escapeHtml(formatCents(r.difference_cents))}</dd></div></dl>
-    <p class="match-status ${r.difference_cents === 0 ? "matched" : "unmatched"}">${r.difference_cents === 0 ? "Zbroj se podudara" : "Zabilježena je razlika unesenih iznosa"}</p><p class="caption">Uspoređuju se uneseni iznosi.</p><div class="dialog-actions no-print"><button class="btn btn-outline" id="btn-print-saved">Ispis</button><button class="btn btn-primary" id="btn-export-saved">Izvezi u Excel</button></div></section></div>`;
+    ${r.difference_cents === 0 ? "" : '<p class="match-status unmatched">Zabilježena je razlika između zbroja stavki i iznosa računa.</p>'}<p class="caption">Uspoređuju se uneseni iznosi.</p>
+    ${confirmDeleteReceipt ? `<div class="delete-confirm no-print" role="alert"><p>Obrisati ovaj račun? Nestat će iz Računa i iz zbroja potrošnje.</p><div class="row-wrap"><button class="btn btn-danger" id="btn-delete-receipt-confirm">Obriši račun</button><button class="btn btn-outline" id="btn-delete-receipt-cancel">Odustani</button></div></div>` : ""}
+    <div class="dialog-actions no-print">${confirmDeleteReceipt ? "" : '<button class="text-button btn-danger-ghost" id="btn-delete-receipt">Obriši račun</button>'}<button class="btn btn-outline" id="btn-print-saved">Ispis</button><button class="btn btn-primary" id="btn-export-saved">Izvezi u Excel</button></div></section></div>`;
 }
 
 function renderKatalog(): string {
   const selectedImg = sanitizeImageUrl(model.selectedProduct?.image_data_url);
   return `
-    ${pageHeader("Katalog artikala", "Pretražite bazu barkodova, dodajte fotografiju proizvoda i pratite zadnje cijene.", '<button class="btn btn-outline no-print" data-toggle-retail>Javni cjenik trgovine</button>')}
+    ${pageHeader("Katalog artikala", "Pretražite bazu barkodova, dodajte fotografiju proizvoda i pratite zadnje cijene.")}
 
     <div class="card">
       <div class="row-wrap" style="margin-bottom: 12px;">
         <input id="inp-cat-barcode" value="${escapeHtml(model.draftCatBarcode)}" placeholder="Barkod" style="width:140px;" />
         <input id="inp-cat-name" value="${escapeHtml(model.draftCatName)}" placeholder="Naziv artikla" style="flex:1;" />
-        <input id="inp-cat-price" value="${escapeHtml(model.draftCatPrice)}" placeholder="Zadnja cijena (€)" style="width:120px;" />
         <label class="btn btn-outline" style="cursor:pointer;">
           📷 Uslikaj / Slika
           <input id="inp-cat-photo" type="file" accept="image/*" capture="environment" style="display:none;" />
@@ -917,36 +1341,47 @@ function renderKatalog(): string {
 
 function renderTrgovine(): string {
   return `
-    ${pageHeader("Trgovine", "Dodajte vlastite trgovine za praćenje cijena i kreiranje popisa po dućanu.")}
-
-    <div class="card">
-      <div class="row-wrap">
-        <input id="inp-store-name" value="${escapeHtml(model.draftStoreName)}" placeholder="Naziv trgovine (npr. Plodine, DM, Pekara)..." style="flex:1;" />
-        <input id="inp-store-loc" value="${escapeHtml(model.draftStoreLoc)}" placeholder="Lokacija (opcionalno)" style="width:200px;" />
-        <button class="btn btn-primary" id="btn-add-store">+ Dodaj trgovinu →</button>
-      </div>
-    </div>
+    ${pageHeader("Moje trgovine", "Trgovine u kojima kupuješ. Nude se na popisima, u kupnji i na računima; poslovnice s cjenikom pamte se na ovom uređaju.")}
 
     <div class="list-container">
-      ${model.stores
-        .map((s) => {
-          const safeColor = sanitizeColor(s.color);
+      ${myStoreRows(model.stores, homeBranches)
+        .map(({ name, store, branch }) => {
+          const safeColor = sanitizeColor(store?.color ?? "#1768D1");
+          const where = branch ? `Poslovnica: ${escapeHtml(branchName(branch.label))} · cijene se traže same`
+            : "Bez poslovnice s cjenikom";
           return `
         <div class="list-row">
           <div class="list-row-left">
             <div class="item-thumb" style="background:${safeColor}18;color:${safeColor};">
-              ${escapeHtml(s.name.slice(0, 1).toUpperCase())}
+              ${escapeHtml(name.slice(0, 1).toUpperCase())}
             </div>
             <div>
-              <div class="item-title">${escapeHtml(s.name)}</div>
-              <div class="item-sub">${escapeHtml(s.location || "Hrvatska")} • ${escapeHtml(s.item_count)} artikala u bazi</div>
+              <div class="item-title">${escapeHtml(name)}</div>
+              <div class="item-sub">${where}</div>
             </div>
           </div>
-          <button class="btn btn-subtle" data-store-plan="${escapeHtml(s.id)}">Kreiraj popis →</button>
+          ${confirmRemoveStore === name
+            ? `<div class="row-wrap" role="alert"><span class="item-sub">Maknuti iz tvojih trgovina?</span><button class="btn btn-danger" type="button" data-store-remove-confirm="${escapeHtml(name)}">Makni</button><button class="btn btn-outline" type="button" data-store-remove-cancel>Odustani</button></div>`
+            : `<div class="row-wrap">
+            ${store ? `<button class="btn btn-subtle" data-store-plan="${escapeHtml(store.id)}">Kreiraj popis →</button>` : ""}
+            <button class="icon-button btn-danger-ghost" type="button" data-store-remove="${escapeHtml(name)}" aria-label="Makni ${escapeHtml(name)} iz mojih trgovina">×</button>
+          </div>`}
         </div>`;
         })
-        .join("")}
+        .join("") || '<section class="card empty-state"><h2>Još nemaš trgovina</h2><p>Odaberi poslovnice u svom mjestu ili dodaj trgovinu ručno.</p></section>'}
     </div>
+
+    ${renderBranchSetup(branchSetup, escapeHtml, homeBranches.map(h => h.chain))}
+
+    <section class="card" aria-label="Dodaj drugu trgovinu">
+      <h2>Dodaj drugu trgovinu</h2>
+      <p class="item-sub">Za trgovinu bez javnog cjenika, npr. pekaru ili tržnicu.</p>
+      <div class="row-wrap">
+        <input id="inp-store-name" aria-label="Naziv trgovine" value="${escapeHtml(model.draftStoreName)}" placeholder="Naziv trgovine (npr. Pekara)" style="flex:2 1 200px;" />
+        <input id="inp-store-loc" aria-label="Mjesto" value="${escapeHtml(model.draftStoreLoc)}" placeholder="Mjesto (neobvezno)" style="flex:1 1 140px;" />
+        <button class="btn btn-outline" id="btn-add-store">Dodaj trgovinu</button>
+      </div>
+    </section>
   `;
 }
 
@@ -1015,7 +1450,7 @@ function renderPrices(): string {
     ${model.comparisonLoaded && partial.length ? `<section class="card"><h2>Nepotpune košarice · izvan poretka</h2><p class="item-sub">Podzbrojevi nisu cijena cijelog popisa.</p>${partial.map(c => row(c)).join("")}</section>` : ""}
     ${complete.length > 1 && model.comparisonLoaded ? `<p class="savings-note">Razlika između najviše i najniže potpune košarice: ${escapeHtml(formatCents(complete.at(-1)!.totalCents - complete[0].totalCents))} (${escapeHtml(formatCents(complete.at(-1)!.totalCents))} − ${escapeHtml(formatCents(complete[0].totalCents))}).</p>` : ""}
     ${!lines.length ? '<section class="card empty-state"><h2>Odaberite popis s artiklima</h2><p>Dodajte artikle na popis ili u košaricu pa usporedite cijene.</p><button class="btn btn-outline" data-goto="planer">Otvori popise</button></section>' : ""}
-    <p class="item-sub">Cijene ne potvrđuju dostupnost na polici. Uvjeti kartica vjernosti nisu evidentirani u ovim podacima.</p><button class="btn btn-outline no-print" data-toggle-retail>Otvori javni cjenik trgovine</button>`;
+    <p class="item-sub">Cijene ne potvrđuju dostupnost na polici. Uvjeti kartica vjernosti nisu evidentirani u ovim podacima.</p>`;
 }
 
 function conflictLabel(group: IdentityConflict, id: string): string {
@@ -1038,132 +1473,8 @@ async function refreshConflictData(): Promise<void> {
   model.receipts = receipts; model.lists = lists;
   model.ledgerStats = stats;
   model.incompleteReceipts = incomplete;
-  if (!stores.some(s => s.id === model.selectedStoreId)) model.selectedStoreId = stores[0]?.id ?? 0;
-}
-
-function retailerChain(name:string):string|null {
-  return chainForStoreName(name);
-}
-
-function renderRetailSearch():string {
-  const r=retail.results;
-  const source=retail.sources.find(s=>s.url===retail.branch);
-  const today=new Intl.DateTimeFormat("sv-SE",{timeZone:"Europe/Zagreb"}).format(new Date());
-  return `<section class="card" aria-label="Internetska pretraga proizvoda"><h2>Pronađi proizvod bez barkoda</h2>
-    <p>Odaberi svoju trgovinu i konkretnu poslovnicu. Javni cjenik preuzima se izravno od trgovca, a naziv tražimo na uređaju.</p>
-    <div class="row-wrap"><select id="retail-store" aria-label="Trgovina za internetsku pretragu" ${retail.busy?"disabled":""}>
-      ${model.stores.map(s=>`<option value="${s.id}" ${model.selectedStoreId===s.id?"selected":""}>${escapeHtml(s.name)} · ${escapeHtml(s.location)}</option>`).join("")}</select>
-      <button class="btn btn-outline" id="retail-load" ${retail.busy?"disabled":""}>Učitaj poslovnice</button></div>
-      ${retail.sources.length ? `<label>Traži poslovnicu po gradu ili adresi<input id="retail-location" placeholder="Npr. Zagreb, Ilica…" ${retail.busy?"disabled":""}/></label><label>Poslovnica i datum cjenika<select id="retail-branch" style="width:100%;max-width:100%;" ${retail.busy?"disabled":""}><option value="">Odaberi poslovnicu…</option>${retail.sources.map(s=>`<option value="${escapeHtml(s.url)}" ${s.url===retail.branch?"selected":""}>${escapeHtml(s.label)} · ${escapeHtml(s.price_date)}</option>`).join("")}</select></label>`:""}
-      <details ${localPriceCsv.inspection?"open":""}><summary>Cjenik druge trgovine · otvori CSV</summary>
-        <p>Odaberi CSV za gore odabranu trgovinu. Datoteka se čita na ovom uređaju. Cijene moraju biti u eurima; datum i poslovnicu provjeri u izvorniku.</p>
-        <input id="retail-file" type="file" accept=".csv,.tsv,text/csv,text/tab-separated-values" aria-label="Lokalni CSV cjenik" ${retail.busy?"disabled":""}/>
-        ${renderCsvMapping()}
-      </details>
-      ${retail.branch==="local"&&localPriceCsv.products?`<p role="status">Aktivan lokalni cjenik: ${escapeHtml(localPriceCsv.filename)} · ${localPriceCsv.products.length} proizvoda. Čuva se do promjene trgovine ili zatvaranja aplikacije.</p>`:""}
-    ${source && source.price_date!==today ? `<p role="status">Cjenik je od ${escapeHtml(source.price_date)}. Nije današnji — cijenu provjeri u poslovnici.</p>`:""}
-    <div class="row-wrap"><input id="retail-query" aria-label="Naziv proizvoda na internetu" value="${escapeHtml(retail.query)}" placeholder="Npr. mlijeko, kava, jabuke…" maxlength="100" style="flex:1;" ${retail.busy?"disabled":""} />
-      <button class="btn btn-primary" id="retail-search" ${retail.busy || !retail.branch?"disabled":""}>${retail.busy?"Dohvaćanje cjenika…":"Pretraži cjenik"}</button></div>
-    <div role="status" aria-live="polite">${retail.error?escapeHtml(retail.error):""}</div>
-      ${r ? `<p>Izvor: ${r.source.chain==="local"?`lokalna datoteka ${escapeHtml(r.source.label)} · datum nije potvrđen`:`<a href="${escapeHtml(r.source.url)}" target="_blank" rel="noreferrer">${escapeHtml(r.source.chain)} · službeni cjenik ${escapeHtml(r.source.price_date)}</a>`}. Učitano ${escapeHtml(new Date(r.fetched_at).toLocaleString("hr-HR"))}. Rezultati: ${r.total_matches}${r.total_matches>100?" (prikazano prvih 100; suzi naziv)":""}. Cjenik ne jamči raspoloživost na polici.</p>
-      ${r.products.length?r.products.map((p,index)=>`<div class="list-row"><div><strong>${escapeHtml(p.name)}</strong><div class="item-sub">${escapeHtml(p.brand)} · ${escapeHtml(p.package)}${p.barcode?` · ${escapeHtml(p.barcode)}`:" · bez barkoda"}</div></div><div><strong>${escapeHtml(formatCents(p.price_cents))}</strong> <button class="btn btn-outline" data-retail-pick="${index}">Unos u košaricu</button> <button class="btn btn-outline" data-retail-pick="${index}" data-retail-target="plan">Unos na popis</button></div></div>`).join(""):"<p>Nema proizvoda za taj naziv u odabranom cjeniku.</p>"}`:""}
-      <p class="item-sub">Odabir popunjava unos u košarici ili na popisu. Provjeri količinu, jedinicu i cijenu prije dodavanja; ništa se ne sprema automatski.</p>
-  </section>`;
-}
-
-function renderCsvMapping():string {
-  const inspection=localPriceCsv.inspection;if(!inspection)return "";
-  const select=(key:string,label:string,selected:number|null|undefined,optional=false)=>`<label>${label}<select id="csv-${key}" ${retail.busy?"disabled":""}><option value="">${optional?"Nema / ne koristi":"Odaberi stupac…"}</option>${inspection.headers.map((h,i)=>`<option value="${i}" ${selected===i?"selected":""}>${i+1}. ${escapeHtml(h)}</option>`).join("")}</select></label>`;
-  const m=inspection.suggested;
-  return `<p><strong>${escapeHtml(localPriceCsv.filename)}</strong> · razdjelnik: ${inspection.delimiter===9?"tabulator":escapeHtml(String.fromCharCode(inspection.delimiter))}. ${m?"Prijedlog stupaca — potvrdi prije korištenja.":"Stupci nisu jednoznačno prepoznati. Odaberi ih ručno."}</p>
-    <div class="row-wrap">${select("name","Naziv proizvoda",m?.name)}${select("price","Maloprodajna cijena (EUR)",m?.price)}${select("barcode","Barkod (neobvezno)",m?.barcode,true)}${select("brand","Marka (neobvezno)",m?.brand,true)}</div>
-    <div style="overflow:auto;max-height:220px"><table><thead><tr>${inspection.headers.map(h=>`<th>${escapeHtml(h)}</th>`).join("")}</tr></thead><tbody>${inspection.sample.map(row=>`<tr>${row.map(v=>`<td>${escapeHtml(v)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>
-    <p>Cijena mora biti iznos za prodajno pakiranje, s najviše dvije decimale. Retci bez naziva ili valjane cijene neće biti uključeni. Nemoj odabrati cijenu po kilogramu ili povijesnu cijenu.</p>
-    <button id="csv-use" class="btn btn-outline" ${retail.busy?"disabled":""}>Potvrdi stupce i koristi cjenik u EUR</button>`;
-}
-
-function bindRetailSearch():void {
-  const store=document.getElementById("retail-store") as HTMLSelectElement|null;
-  if(store) store.onchange=()=>{model.selectedStoreId=Number(store.value);retail.sources=[];retail.results=null;retail.branch="";retail.error="";localPriceCsv.inspection=null;localPriceCsv.products=null;localPriceCsv.bytes=[];render();};
-  const location=document.getElementById("retail-location") as HTMLInputElement|null;
-  if(location) location.oninput=()=>{
-    const select=document.getElementById("retail-branch") as HTMLSelectElement|null;if(!select)return;
-    const normalize=(s:string)=>s.toLocaleLowerCase("hr").normalize("NFD").replace(/[\u0300-\u036f]/g,"");
-    const query=normalize(location.value.trim());
-    select.innerHTML=`<option value="">Odaberi poslovnicu…</option>`+retail.sources.filter(s=>normalize(s.label).includes(query)).map(s=>`<option value="${escapeHtml(s.url)}">${escapeHtml(s.label)} · ${escapeHtml(s.price_date)}</option>`).join("");
-    retail.branch="";retail.results=null;
-    const button=document.getElementById("retail-search") as HTMLButtonElement|null;if(button)button.disabled=true;
-  };
-  const file=document.getElementById("retail-file") as HTMLInputElement|null;
-  if(file)file.onchange=async()=>{
-    const chosen=file.files?.[0];if(!chosen||retail.busy)return;
-    localPriceCsv.inspection=null;localPriceCsv.products=null;localPriceCsv.bytes=[];retail.results=null;retail.branch="";retail.error="";
-    if(chosen.size>12_000_000){retail.error="Cjenik je prevelik (najviše 12 MB).";render();return;}
-    retail.busy=true;localPriceCsv.storeId=model.selectedStoreId;localPriceCsv.filename=chosen.name;render();
-    try{localPriceCsv.bytes=Array.from(new Uint8Array(await chosen.arrayBuffer()));localPriceCsv.inspection=await inspectPriceCsv(localPriceCsv.bytes);}
-    catch(e){retail.error=`CSV nije učitan: ${e}`;}
-    finally{retail.busy=false;render();}
-  };
-  const use=document.getElementById("csv-use");
-  if(use)use.onclick=async()=>{
-    if(retail.busy||!localPriceCsv.inspection)return;
-    if(localPriceCsv.storeId!==model.selectedStoreId){retail.error="Trgovina se promijenila; ponovno odaberi CSV.";render();return;}
-    const index=(key:string)=>{const value=(document.getElementById(`csv-${key}`) as HTMLSelectElement).value;return value===""?null:Number(value);};
-    const name=index("name"),price=index("price");if(name===null||price===null){retail.error="Odaberi naziv i cijenu.";render();return;}
-    const mapping:CsvMapping={delimiter:localPriceCsv.inspection.delimiter,name,price,barcode:index("barcode"),brand:index("brand"),quantity:null,unit:null};
-    retail.busy=true;retail.error="";render();
-    try{localPriceCsv.products=await readPriceCsv(localPriceCsv.bytes,mapping);retail.sources=[];retail.branch="local";retail.storeId=localPriceCsv.storeId;localPriceCsv.inspection=null;localPriceCsv.bytes=[];showToast(`Učitano ${localPriceCsv.products.length} proizvoda. Sada pretraži naziv.`);}
-    catch(e){retail.error=`Cjenik nije prihvaćen: ${e}`;}
-    finally{retail.busy=false;render();}
-  };
-  const branch=document.getElementById("retail-branch") as HTMLSelectElement|null;
-  if(branch) branch.onchange=()=>{retail.branch=branch.value;retail.results=null;render();};
-  const query=document.getElementById("retail-query") as HTMLInputElement|null;
-  if(query) query.oninput=()=>{retail.query=query.value;};
-  const load=document.getElementById("retail-load");
-  if(load) load.onclick=async()=>{
-    if(retail.busy)return;
-    const selected=activeStore(); const chain=selected?retailerChain(selected.name):null;
-    if(!chain){retail.error=`Podržani su ${CHAINS.map(chainName).join(", ")}. Odaberi jednu od tih trgovina.`;render();return;}
-    localPriceCsv.products=null;localPriceCsv.inspection=null;localPriceCsv.bytes=[];
-    retail.busy=true;retail.error="";retail.sources=[];retail.results=null;retail.branch="";retail.storeId=selected!.id;render();
-    try{retail.sources=await retailSources(chain);}
-    catch(e){retail.error=`Dohvat poslovnica nije uspio: ${e}`;}
-    finally{retail.busy=false;render();}
-  };
-  const search=document.getElementById("retail-search");
-  if(search) search.onclick=async()=>{
-    if(retail.busy)return;
-    if(retail.storeId!==model.selectedStoreId){retail.error="Trgovina se promijenila; ponovno učitaj poslovnice.";render();return;}
-    if(retail.branch==="local"&&localPriceCsv.products){
-      const normalize=(s:string)=>s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g,"").replace(/đ/g,"d");
-      const tokens=normalize(retail.query.trim()).split(/\s+/).filter(Boolean);
-      if(retail.query.trim().length<2||!tokens.length){retail.error="Upiši barem dva znaka naziva.";render();return;}
-      const matches=localPriceCsv.products.filter(p=>tokens.every(t=>normalize(`${p.name} ${p.brand}`).includes(t)));
-      retail.error="";retail.results={source:{chain:"local",url:"",label:localPriceCsv.filename,price_date:""},fetched_at:new Date().toISOString(),products:matches.slice(0,100),total_matches:matches.length};render();return;
-    }
-    retail.busy=true;retail.error="";retail.results=null;render();
-    try{retail.results=await retailSearch(retail.branch,retail.query);}
-    catch(e){retail.error=`Pretraga nije uspjela: ${e}`;}
-    finally{retail.busy=false;render();}
-  };
-  document.querySelectorAll<HTMLButtonElement>("[data-retail-pick]").forEach(button=>{button.onclick=()=>{
-    if(retail.storeId!==model.selectedStoreId){showToast("Ponovno odaberi trgovinu i cjenik.");return;}
-    const product=retail.results?.products[Number(button.dataset.retailPick)];if(!product)return;
-    if(button.dataset.retailTarget==="plan") {
-      const list=currentList();
-      if(!list || (list.store_id!==null && list.store_id!==model.selectedStoreId)) {
-        showToast("Najprije kreiraj popis za odabranu trgovinu u Planeru.");return;
-      }
-      model.draftPlanName=product.name;model.draftPlanPrice=(product.price_cents/100).toFixed(2);model.draftPlanQty="1";model.draftPlanUnit="kom";
-      model.draftPlanStore=model.stores.find(s=>s.id===retail.storeId)?.name??model.draftPlanStore;
-      retail.results=null;model.retailOpen=false;model.tab="planer";render();
-      document.getElementById("inp-plan-name")?.focus();
-      showToast(`Pripremljeno za popis ${list.name}. Provjeri jedinicu i količinu pa dodaj.`);return;
-    }
-    model.draftName=product.name;model.draftBarcode=product.barcode??"";model.draftPrice=(product.price_cents/100).toFixed(2);model.draftQty="1";model.draftUnit="kom";model.draftPhotoDataUrl=null;
-    retail.results=null;model.retailOpen=false;model.tab="kosarica";render();document.getElementById("inp-name")?.focus();showToast("Unos je popunjen. Provjeri jedinicu, količinu i cijenu prije dodavanja.");
-  };});
+  // A purchase in progress keeps no silent replacement store; it asks for one instead.
+  keepPurchaseStore(stores);
 }
 
 function renderSyncProgress(): string {
@@ -1195,6 +1506,7 @@ async function trackPackageExport(role: PeerRole, filter?: string | null): Promi
 function render(): void {
   const root = document.getElementById("app");
   if (!root) return;
+  viewStale = false;
 
   let content = "";
   switch (model.tab) {
@@ -1235,7 +1547,6 @@ function render(): void {
       ${renderSidebar()}
       <main class="main-content">
           ${renderProductTabs(model.tab)}
-          ${model.retailOpen && ["kosarica", "planer", "katalog", "cijene"].includes(model.tab) ? renderRetailSearch() : ""}
           <div role="status" aria-live="polite" aria-atomic="true">${model.tab === "sync" && syncDetailsOpen ? "" : renderSyncProgress()}</div>
           ${model.incompleteReceipts ? `<div class="card" role="status">Računi koji čekaju dovršetak prijenosa: ${model.incompleteReceipts}. Prikazat će se kada stignu sve potvrđene stavke i zbrojevi budu usklađeni.</div>` : ""}
           ${(model.conflicts.length || model.conflictReview) && model.tab !== "napredno" ? renderIdentityConflicts() : ""}
@@ -1266,8 +1577,8 @@ function render(): void {
           <div class="row-wrap">
             <button class="btn btn-outline" id="btn-capture-frame" style="flex:1;">📸 Uslikaj proizvod kao ikonu</button>
             <label class="btn btn-subtle" style="cursor:pointer;">
-              🖼️ Odaberi sliku
-              <input id="inp-modal-photo" type="file" accept="image/*" capture="environment" style="display:none;" />
+              🖼️ Barkod sa slike
+              <input id="inp-modal-photo" type="file" accept="image/*" style="display:none;" />
             </label>
           </div>
           <div class="row">
@@ -1281,6 +1592,7 @@ function render(): void {
     <div id="toast-container">${model.toast ? `<div class="toast">${escapeHtml(model.toast)}</div>` : ""}</div>
   `;
 
+  persistCart();
   bindEvents();
 }
 
@@ -1298,22 +1610,44 @@ function stopScannerCamera(): void {
   stream?.getTracks().forEach((t) => t.stop());
 }
 
+/**
+ * The last price of an article in the store of this purchase, as the price field
+ * shows it; empty when it was not bought there, since another store's price would be wrong.
+ */
+async function storePriceText(barcode: string): Promise<string> {
+  const store = purchaseStore();
+  if (!store) return "";
+  const prices = await getProductStorePrices(barcode).catch(() => []);
+  const here = prices.find(p => storeKey(p.store_name) === storeKey(store.name));
+  return here?.price_cents ? (here.price_cents / 100).toFixed(2).replace(".", ",") : "";
+}
+
 async function applyScannedBarcode(rawCode: string): Promise<void> {
   const code = rawCode.trim();
   if (!code) return;
+  if (receiptSaving) { showToast("Račun se upravo sprema; skeniraj ponovno za trenutak."); return; }
 
   stopScannerCamera();
   model.scannerOpen = false;
   model.draftBarcode = code;
   model.draftModalBarcode = "";
 
-  const found = await getProduct(code);
+  // Already in the cart (from the list or scanned before): show that line instead of adding it again.
+  const inCart = model.cart.find(item => item.barcode === code);
+  if (inCart) {
+    model.draftBarcode = "";
+    cartTaken.add(inCart.id);
+    editingCartItemId = inCart.id;
+    renderInPlace();
+    showToast(`${inCart.name} je već u košarici. Provjeri količinu i cijenu pa spremi.`);
+    return;
+  }
+
+  const found = await getProduct(code).catch(() => null);
   if (found) {
     model.draftName = found.name;
     model.draftUnit = found.default_unit;
-    if (found.last_price_cents > 0) {
-      model.draftPrice = (found.last_price_cents / 100).toFixed(2);
-    }
+    model.draftPrice = await storePriceText(code);
     if (found.image_data_url && !model.draftPhotoDataUrl) {
       model.draftPhotoDataUrl = found.image_data_url;
     }
@@ -1365,7 +1699,7 @@ function startVideoBarcodeDetection(video: HTMLVideoElement): void {
 
 function bindEvents(): void {
   document.querySelectorAll<HTMLButtonElement>("[data-show-sync-status]").forEach(button => {
-    button.onclick = () => { syncDetailsOpen = true; model.tab = "sync"; render(); };
+    button.onclick = () => { leavePage("sync"); syncDetailsOpen = true; model.tab = "sync"; render(); };
   });
   document.querySelectorAll<HTMLButtonElement>("[data-open-list]").forEach(button => {
     button.onclick = () => {
@@ -1373,18 +1707,22 @@ function bindEvents(): void {
       if (!model.lists.some(list => list.id === id)) return;
       model.selectedListId = id;
       model.draftPlanStore = null;
+      shopChooserListId = null;
       render();
+      // On a phone the list cards fill the screen; show the opened list, not the top again.
+      document.querySelector(".plan-add")?.scrollIntoView({ block: "start" });
     };
   });
   document.querySelectorAll<HTMLButtonElement>("[data-edit-cart]").forEach(button => {
     button.onclick = () => {
+      if (receiptSaving) return;
       editingCartItemId = button.dataset.editCart ?? null;
-      render();
+      renderInPlace();
       document.getElementById("cart-edit-quantity")?.focus();
     };
   });
   document.querySelectorAll<HTMLButtonElement>("[data-cancel-cart-edit]").forEach(button => {
-    button.onclick = () => { editingCartItemId = null; render(); };
+    button.onclick = () => { editingCartItemId = null; renderInPlace(); };
   });
   const editor = document.getElementById("cart-edit-form") as HTMLFormElement | null;
   if (editor) {
@@ -1404,15 +1742,16 @@ function bindEvents(): void {
     editor.onsubmit = event => {
       event.preventDefault();
       const result = readEdit();
-      if (!result) return;
+      if (!result) { editingCartItemId = null; renderInPlace(); return; }
       if (!result.ok) {
         const error = document.getElementById("cart-edit-error");
         if (error) error.textContent = result.error;
         return;
       }
       model.cart = model.cart.map(item => item.id === editingCartItemId ? result.item : item);
+      if (editingCartItemId) cartTaken.add(editingCartItemId);
       editingCartItemId = null;
-      render();
+      renderInPlace();
     };
   }
   document.querySelectorAll<HTMLButtonElement>("[data-fs-open-pairing]").forEach(button => {
@@ -1425,7 +1764,6 @@ function bindEvents(): void {
       render();
     };
   });
-  bindRetailSearch();
   const busy = syncTracker.progress?.state === "running";
   for (const id of ["btn-export-bundle", "btn-export-family-bundle", "inp-import-bundle"]) {
     const control = document.getElementById(id) as HTMLButtonElement | HTMLInputElement | null;
@@ -1465,6 +1803,7 @@ function bindEvents(): void {
     btn.onclick = () => {
       const nextTab = btn.dataset.tab as Tab;
       if (nextTab === "sync") syncDetailsOpen = false;
+      if (nextTab !== model.tab) leavePage(nextTab);
       model.tab = nextTab;
       if (nextTab === "cijene" && !model.comparisonLoaded && !model.comparisonBusy) {
         void refreshComparisons();
@@ -1478,6 +1817,7 @@ function bindEvents(): void {
     btn.onclick = () => {
       const nextTab = btn.dataset.goto as Tab;
       if (nextTab === "sync") syncDetailsOpen = false;
+      if (nextTab !== model.tab) leavePage(nextTab);
       if (nextTab === "cijene" && model.tab === "planer") {
         const list = currentList();
         model.comparisonSource = list ? `list:${list.id}` : "cart";
@@ -1494,13 +1834,6 @@ function bindEvents(): void {
     };
   });
 
-  document.querySelectorAll<HTMLButtonElement>("[data-toggle-retail]").forEach((btn) => {
-    btn.onclick = () => {
-      model.retailOpen = !model.retailOpen;
-      render();
-    };
-  });
-
   document.querySelectorAll<HTMLButtonElement>("[data-close-dialog]").forEach((btn) => {
     btn.onclick = async () => {
       if (model.pairingOpen) {
@@ -1508,6 +1841,7 @@ function bindEvents(): void {
         return;
       }
       model.selectedReceipt = null;
+      confirmDeleteReceipt = false;
       model.accessMember = null;
       model.removalMember = null;
       render();
@@ -1516,14 +1850,72 @@ function bindEvents(): void {
 
   document.querySelectorAll<HTMLButtonElement>("[data-store-plan]").forEach((btn) => {
     btn.onclick = () => {
-      model.selectedStoreId = Number(btn.dataset.storePlan);
-      model.draftNewListStoreId = model.selectedStoreId;
+      // Only the new list's store; the store of a purchase in progress stays as it is.
+      model.draftNewListStoreId = Number(btn.dataset.storePlan);
       model.newListError = "";
       model.newListOpen = true;
+      leavePage("planer");
       model.tab = "planer";
       render();
     };
   });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-pair-own]").forEach(button => {
+    button.onclick = () => pairLine(button.dataset.pairOwn!, button.dataset.pairLine!);
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-pair-no]").forEach(button => {
+    button.onclick = () => { pairDismissed.add(button.dataset.pairNo!); renderInPlace(); };
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-shop-more]").forEach(button => {
+    button.onclick = () => {
+      const store = purchaseStore();
+      if (store) void startShopping(Number(button.dataset.shopMore), storeKey(store.name), store.name, store.id);
+    };
+  });
+
+  const btnEmptyCart = document.getElementById("btn-empty-cart");
+  if (btnEmptyCart) btnEmptyCart.onclick = () => { if (!receiptSaving) { confirmEmptyCart = true; renderInPlace(); } };
+  const btnEmptyCartCancel = document.getElementById("btn-empty-cart-cancel");
+  if (btnEmptyCartCancel) btnEmptyCartCancel.onclick = () => { confirmEmptyCart = false; renderInPlace(); };
+  const btnEmptyCartConfirm = document.getElementById("btn-empty-cart-confirm");
+  if (btnEmptyCartConfirm) btnEmptyCartConfirm.onclick = () => {
+    if (receiptSaving) return;
+    model.cart = [];
+    cartOrigins.clear();
+    cartTaken.clear();
+    removedFromCart.clear();
+    pairDismissed.clear();
+    model.selectedStoreId = defaultStoreId(model.stores);
+    model.receiptTotalInput = "";
+    confirmEmptyCart = false;
+    render();
+    showToast("Košarica je prazna. Artikli s popisa ostali su nekupljeni.");
+  };
+
+  const btnDeleteReceipt = document.getElementById("btn-delete-receipt");
+  if (btnDeleteReceipt) btnDeleteReceipt.onclick = () => { confirmDeleteReceipt = true; render(); };
+  const btnDeleteReceiptCancel = document.getElementById("btn-delete-receipt-cancel");
+  if (btnDeleteReceiptCancel) btnDeleteReceiptCancel.onclick = () => { confirmDeleteReceipt = false; render(); };
+  const btnDeleteReceiptConfirm = document.getElementById("btn-delete-receipt-confirm") as HTMLButtonElement | null;
+  if (btnDeleteReceiptConfirm && model.selectedReceipt) {
+    const target = model.selectedReceipt;
+    btnDeleteReceiptConfirm.onclick = async () => {
+      btnDeleteReceiptConfirm.disabled = true;
+      try {
+        await archiveReceipt(target.sync_id);
+        model.receipts = await listReceipts();
+        model.products = await listProducts(model.productSearch).catch(() => model.products);
+        model.selectedReceipt = null;
+        confirmDeleteReceipt = false;
+        render();
+        showToast(`Račun za ${target.store_name} od ${formatDate(target.created_at)} je obrisan.`);
+      } catch (error) {
+        btnDeleteReceiptConfirm.disabled = false;
+        showToast(`Račun nije obrisan: ${error}`);
+      }
+    };
+  }
 
   const btnCameraScan = document.getElementById("btn-camera-scan");
   if (btnCameraScan) {
@@ -1535,6 +1927,7 @@ function bindEvents(): void {
           perm = await requestBarcodePermissions();
         }
         if (perm === "granted") {
+          nativeScanCancelled = false;
           nativeScannerActive = true;
           const scanned = await scanNativeBarcode({
             windowed: false,
@@ -1548,6 +1941,7 @@ function bindEvents(): void {
         }
       } catch {
         nativeScannerActive = false;
+        if (nativeScanCancelled) { nativeScanCancelled = false; return; }
       }
 
       // 2. Web / Desktop tok s kamerom i BarcodeDetector dekodiranjem uživo
@@ -1599,31 +1993,22 @@ function bindEvents(): void {
   const inpModalPhoto = document.getElementById("inp-modal-photo") as HTMLInputElement | null;
   if (inpModalPhoto) {
     inpModalPhoto.onchange = async () => {
+      // The photo is only read for its barcode; it does not become the article's picture.
       const file = inpModalPhoto.files?.[0];
       if (!file) return;
-      if (window.BarcodeDetector) {
-        try {
-          const bitmap = await createImageBitmap(file);
-          const detector = new window.BarcodeDetector({
-            formats: ["ean_13", "ean_8", "upc_a", "upc_e", "code_128", "qr_code"],
-          });
-          const hits = await detector.detect(bitmap);
-          const code = hits.find((h) => h.rawValue?.trim())?.rawValue?.trim();
-          if (code) {
-            model.draftModalBarcode = code;
-            const modalInp = document.getElementById("inp-modal-barcode") as HTMLInputElement | null;
-            if (modalInp) modalInp.value = code;
-          }
-        } catch {
-          // Slika nema čitljiv barkod; nastavi s postavljanjem ikone.
-        }
+      if (!window.BarcodeDetector) return showToast("Na ovom uređaju barkod se ne može pročitati sa slike. Upiši ga.");
+      try {
+        const bitmap = await createImageBitmap(file);
+        const detector = new window.BarcodeDetector({
+          formats: ["ean_13", "ean_8", "upc_a", "upc_e", "code_128", "qr_code"],
+        });
+        const code = (await detector.detect(bitmap)).find((h) => h.rawValue?.trim())?.rawValue?.trim();
+        bitmap.close();
+        if (!code) return showToast("Na slici nije pronađen barkod. Upiši ga.");
+        await applyScannedBarcode(code);
+      } catch {
+        showToast("Na slici nije pronađen barkod. Upiši ga.");
       }
-      const reader = new FileReader();
-      reader.onload = () => {
-        model.draftPhotoDataUrl = typeof reader.result === "string" ? reader.result : null;
-        showToast("Slika proizvoda postavljena kao ikona!");
-      };
-      reader.readAsDataURL(file);
     };
   }
 
@@ -1654,6 +2039,19 @@ function bindEvents(): void {
   if (storeSelect) {
     storeSelect.onchange = () => {
       model.selectedStoreId = Number(storeSelect.value);
+      persistCart();
+      // Prices of the old store no longer hold: the price field and the suggestions follow the new one.
+      void (async () => {
+        if (model.draftBarcode) model.draftPrice = await storePriceText(model.draftBarcode);
+        await syncWaitingLines();
+        renderInPlace();
+        const own = model.cart.filter(line => !cartOrigins.has(line.id) || cartTaken.has(line.id)).length;
+        if (own) showToast(`Trgovina kupnje je sad ${purchaseStore()?.name ?? "nepoznata"}. Provjeri cijene artikala koje si već dodao (${own}); one su iz prethodne trgovine.`);
+      })();
+      quickFind.results = null;
+      quickFind.searchedQuery = "";
+      scheduleQuickSearch();
+      renderInPlace();
     };
   }
 
@@ -1666,15 +2064,23 @@ function bindEvents(): void {
   if (nameInp) {
     nameInp.oninput = () => {
       model.draftName = nameInp.value;
+      if (quickFind.query !== nameInp.value) {
+        quickFindSeq++;
+        Object.assign(quickFind, { query: nameInp.value, busy: false, error: "" });
+        scheduleQuickSearch();
+        refreshQuickFind();
+      }
     };
   }
   if (qtyInp) {
     qtyInp.oninput = () => {
+      cartAmountTyped = true;
       model.draftQty = qtyInp.value;
     };
   }
   if (unitInp) {
     unitInp.onchange = () => {
+      cartAmountTyped = true;
       model.draftUnit = unitInp.value as Unit;
     };
   }
@@ -1692,13 +2098,11 @@ function bindEvents(): void {
       const code = barcodeInp.value.trim();
       model.draftBarcode = code;
       if (!code) return;
-      const found = await getProduct(code);
+      const found = await getProduct(code).catch(() => null);
       if (found) {
         model.draftName = found.name;
         model.draftUnit = found.default_unit;
-        if (found.last_price_cents > 0) {
-          model.draftPrice = (found.last_price_cents / 100).toFixed(2);
-        }
+        model.draftPrice = await storePriceText(code);
         model.draftPhotoDataUrl = found.image_data_url ?? null;
         if (nameInp) nameInp.value = model.draftName;
         if (unitInp) unitInp.value = model.draftUnit;
@@ -1734,25 +2138,23 @@ function bindEvents(): void {
     btnAddCart.onclick = () => {
       const barcode = (barcodeInp?.value ?? model.draftBarcode).trim();
       const name = (nameInp?.value ?? model.draftName).trim();
-      const qty = Number.parseFloat(qtyInp?.value ?? model.draftQty) || 1;
+      const qty = parseQuantity(qtyInp?.value ?? model.draftQty);
       const unit = ((unitInp?.value as Unit) ?? model.draftUnit) || "kom";
-      const priceCents = parseEuroToCents(priceInp?.value ?? model.draftPrice);
+      const priceCents = parseEuroCents(priceInp?.value ?? model.draftPrice);
 
-      if (!name || priceCents <= 0) {
-        return showToast("Unesite naziv artikla i valjanu cijenu.");
+      if (!name || !priceCents) {
+        return showToast("Upiši naziv artikla i cijenu, npr. 2,49.");
       }
+      if (qty === null) return showToast("Količina mora biti veća od nule, npr. 1 ili 0,5.");
+      if (receiptSaving) return showToast("Račun se upravo sprema; dodaj artikl za trenutak.");
 
-      const item: CartItem = {
-        id: crypto.randomUUID(),
-        barcode,
-        name,
-        quantity: qty,
-        unit,
-        unit_price_cents: priceCents,
-        total_cents: calcLineCents(qty, unit, priceCents),
-        image_data_url: model.draftPhotoDataUrl,
-      };
-      model.cart.push(item);
+      const note = addCartLine({ barcode, name, quantity: qty, unit, priceCents, image: model.draftPhotoDataUrl }, cartAmountTyped);
+      // A typed amount on a line of the user's own is a change that pairing must keep.
+      const own = !note && cartAmountTyped ? model.cart[model.cart.length - 1] : undefined;
+      if (own && !cartOrigins.has(own.id)) cartTaken.add(own.id);
+      if (note) showToast(note);
+      cartAmountTyped = false;
+      resetQuickFind();
       model.draftBarcode = "";
       model.draftName = "";
       model.draftQty = "1";
@@ -1765,10 +2167,18 @@ function bindEvents(): void {
 
   document.querySelectorAll<HTMLButtonElement>("[data-remove-cart]").forEach((btn) => {
     btn.onclick = () => {
+      if (receiptSaving) return;
       const id = btn.dataset.removeCart;
       model.cart = model.cart.filter((i) => i.id !== id);
-      if (id) cartOrigins.delete(id);
-      render();
+      if (id) {
+        const planned = cartOrigins.get(id);
+        if (planned !== undefined) removedFromCart.add(planned);
+        cartOrigins.delete(id);
+        cartTaken.delete(id);
+      }
+      // With nothing left, the next "Kreni u kupnju" starts afresh, in a store chosen again.
+      if (!model.cart.length) { removedFromCart.clear(); pairDismissed.clear(); model.selectedStoreId = defaultStoreId(model.stores); }
+      renderInPlace();
     };
   });
 
@@ -1776,12 +2186,9 @@ function bindEvents(): void {
   if (inpReceiptTotal) {
     inpReceiptTotal.oninput = () => {
       model.receiptTotalInput = inpReceiptTotal.value;
-      render();
-      const restored = document.getElementById("inp-receipt-total") as HTMLInputElement | null;
-      if (restored) {
-        restored.focus();
-        restored.setSelectionRange(restored.value.length, restored.value.length);
-      }
+      const slot = document.getElementById("receipt-match");
+      if (slot) slot.innerHTML = receiptMatchHtml();
+      persistCart();
     };
   }
 
@@ -1791,52 +2198,68 @@ function bindEvents(): void {
   const btnSaveReceipt = document.getElementById("btn-save-receipt");
   if (btnSaveReceipt) {
     btnSaveReceipt.onclick = async () => {
+      if (receiptSaving) return;
       if (model.cart.length === 0) return showToast("Košarica je prazna.");
-      const store = activeStore();
-      const receiptCents = model.receiptTotalInput
-        ? parseEuroToCents(model.receiptTotalInput)
-        : cartTotalCents();
+      const store = purchaseStore();
+      if (!store) return showToast("Odaberi trgovinu kupnje na vrhu stranice.");
+      const typed = typedReceiptCents();
+      if (typed === null) return showToast("Iznos računa nije ispravan. Upiši ga ovako: 12,49");
+      // An unanswered "Je li to s popisa?" would put one article on the receipt twice.
+      const asking = model.cart.find(line => pairQuestion(line));
+      if (asking) return showToast(`Prvo odgovori je li „${asking.name}” artikl s popisa (pitanje je uz taj redak u košarici).`);
+      const entered = model.receiptTotalInput.trim().length > 0;
+      receiptSaving = true;
+      renderInPlace();
+      // The receipt is exactly what the cart shows; exactly that is cleared afterwards.
+      const sent = [...model.cart];
+      const sentIds = new Set(sent.map(line => line.id));
+      let saved: ReceiptSummary;
       try {
-        const saved = await saveReceipt(
-          store?.id ?? 1,
-          store?.name ?? "Trgovina",
-          model.cart,
-          receiptCents,
-        );
-        model.receipts.unshift(saved);
-        model.products = await listProducts();
-        const ver = await verifyReceipt(saved.cart_total_cents, saved.receipt_total_cents);
-        const fromLists = model.cart.flatMap(line => cartOrigins.get(line.id) ?? []);
-        model.cart = [];
-        cartOrigins.clear();
-        model.receiptTotalInput = "";
-        // The receipt is saved; marking the list is a second step that must not undo it.
-        const listsBefore = model.lists;
-        let listNote = "";
-        try {
-          const { marked, failed } = await markBought(fromLists);
-          if (marked) listNote += ` Na popisu je označeno kupljenim: ${countItems(marked)}.`;
-          if (failed) listNote += ` ${countItems(failed)} nije označeno; označi ih na popisu.`;
-          listNote += finishedNote(newlyFinished(listsBefore));
-        } catch (error) {
-          listNote = ` Popis nije osvježen: ${error}`;
-        }
-        render();
-        showToast(
-          (ver.is_matched
-            ? "Račun spremljen — uneseni iznosi se podudaraju."
-            : "Račun spremljen s razlikom unesenih iznosa.") + listNote,
-        );
+        saved = await saveReceipt(store.id, store.name, sent, entered ? typed : cartTotalCents());
       } catch (e) {
-        showToast(`Greška spremanja: ${e}`);
+        receiptSaving = false;
+        model.stores = await listStores().catch(() => model.stores);
+        keepPurchaseStore(model.stores);
+        renderInPlace();
+        showToast(`Račun nije spremljen: ${e}`);
+        return;
       }
+      // The receipt is saved: empty the cart at once, so a second tap cannot save it again.
+      const fromLists = sent.flatMap(line => cartOrigins.get(line.id) ?? []);
+      model.cart = model.cart.filter(line => !sentIds.has(line.id));
+      for (const id of sentIds) { cartOrigins.delete(id); cartTaken.delete(id); }
+      if (!model.cart.length) { removedFromCart.clear(); pairDismissed.clear(); }
+      // The next purchase asks for its store again, unless there is only one.
+      if (!model.cart.length && model.stores.length !== 1) model.selectedStoreId = 0;
+      confirmEmptyCart = false;
+      model.receiptTotalInput = "";
+      model.receipts.unshift(saved);
+      receiptSaving = false;
+      render();
+      // Marking the list and refreshing the catalog are further steps that must not undo the receipt.
+      const listsBefore = model.lists;
+      let listNote = "";
+      try {
+        const { marked, failed } = await markBought(fromLists);
+        if (marked) listNote += ` Na popisu je označeno kupljenim: ${countItems(marked)}.`;
+        if (failed) listNote += ` ${countItems(failed)} nije označeno; označi ih na popisu.`;
+        listNote += finishedNote(newlyFinished(listsBefore));
+      } catch (error) {
+        listNote = ` Popis nije osvježen: ${error}`;
+      }
+      model.products = await listProducts().catch(() => model.products);
+      render();
+      const check = !entered ? " Iznos s blagajne nije upisan, pa zbroj nije provjeren."
+        : saved.difference_cents === 0 ? " Zbroj se podudara s iznosom s blagajne."
+        : ` Razlika prema iznosu s blagajne: ${formatCents(saved.difference_cents)}.`;
+      showToast(`Račun za ${store.name} je spremljen.${check}${listNote}`);
     };
   }
 
   const btnExcel = document.getElementById("btn-export-excel");
   if (btnExcel) {
     btnExcel.onclick = async () => {
-      const store = activeStore();
+      const store = purchaseStore();
       const receipt: ReceiptSummary = {
         id: Date.now(),
         sync_id: crypto.randomUUID(),
@@ -1845,9 +2268,7 @@ function bindEvents(): void {
         created_at: new Date().toISOString(),
         items: model.cart,
         cart_total_cents: cartTotalCents(),
-        receipt_total_cents: model.receiptTotalInput
-          ? parseEuroToCents(model.receiptTotalInput)
-          : cartTotalCents(),
+        receipt_total_cents: model.receiptTotalInput.trim() ? typedReceiptCents() ?? cartTotalCents() : cartTotalCents(),
         difference_cents: 0,
       };
       try {
@@ -1879,12 +2300,23 @@ function bindEvents(): void {
       const loc = (inpStoreLoc?.value ?? model.draftStoreLoc).trim();
       if (!name) return showToast("Unesite naziv trgovine.");
       try {
-        await addStore(name, loc, "#1768D1");
+        const existed = model.stores.some(s => s.name.trim().toLocaleLowerCase("hr") === name.toLocaleLowerCase("hr"));
+        const store = await addStore(name, loc, "#1768D1");
         await refreshConflictData();
         model.draftStoreName = "";
         model.draftStoreLoc = "";
+        const back = branchSetupReturnTab;
+        if (back) {
+          // Back to the purchase or list the store was missing for.
+          branchSetupReturnTab = null;
+          model.tab = back;
+          if (back === "kosarica" && !purchaseStore()) {
+            model.selectedStoreId = store.id;
+            await syncWaitingLines();
+          }
+        }
         render();
-        showToast(`Trgovina "${name}" dodana!`);
+        showToast(existed ? `${store.name} je već među tvojim trgovinama.` : `${store.name} je dodana među tvoje trgovine.`);
       } catch (e) {
         showToast(`Greška: ${e}`);
       }
@@ -1893,7 +2325,6 @@ function bindEvents(): void {
 
   const inpCatBarcode = document.getElementById("inp-cat-barcode") as HTMLInputElement | null;
   const inpCatName = document.getElementById("inp-cat-name") as HTMLInputElement | null;
-  const inpCatPrice = document.getElementById("inp-cat-price") as HTMLInputElement | null;
   if (inpCatBarcode) {
     inpCatBarcode.oninput = () => {
       model.draftCatBarcode = inpCatBarcode.value;
@@ -1904,23 +2335,18 @@ function bindEvents(): void {
       model.draftCatName = inpCatName.value;
     };
   }
-  if (inpCatPrice) {
-    inpCatPrice.oninput = () => {
-      model.draftCatPrice = inpCatPrice.value;
-    };
-  }
 
   const photoInput = document.getElementById("inp-cat-photo") as HTMLInputElement | null;
   if (photoInput) {
-    photoInput.onchange = () => {
+    photoInput.onchange = async () => {
       const file = photoInput.files?.[0];
       if (!file) return;
-      const reader = new FileReader();
-      reader.onload = () => {
-        model.draftPhotoDataUrl = typeof reader.result === "string" ? reader.result : null;
-        showToast("Slika proizvoda učitana!");
-      };
-      reader.readAsDataURL(file);
+      try {
+        draftCatPhoto = await shrinkImage(file);
+        showToast("Slika je spremna. Spremi artikl.");
+      } catch {
+        showToast("Ta se slika ne može otvoriti. Probaj drugu.");
+      }
     };
   }
 
@@ -1929,22 +2355,22 @@ function bindEvents(): void {
     btnSaveProduct.onclick = async () => {
       const barcode = (inpCatBarcode?.value ?? model.draftCatBarcode).trim();
       const name = (inpCatName?.value ?? model.draftCatName).trim();
-      const priceCents = parseEuroToCents(inpCatPrice?.value ?? model.draftCatPrice);
-      if (!barcode || !name) return showToast("Unesite barkod i naziv artikla.");
+      if (!barcode || !name) return showToast("Upiši barkod i naziv artikla.");
       try {
+        // An article that exists keeps its unit, category, last price and photo; prices come from receipts.
+        const existing = model.products.find(p => p.barcode === barcode) ?? await getProduct(barcode).catch(() => null);
         await upsertProduct({
           barcode,
           name,
-          category: "Opće",
-          defaultUnit: "kom",
-          priceCents,
-          storeName: activeStore()?.name ?? "Super Konzum",
-          imageDataUrl: model.draftPhotoDataUrl,
+          category: existing?.category ?? "Opće",
+          defaultUnit: existing?.default_unit ?? "kom",
+          priceCents: 0,
+          storeName: "",
+          imageDataUrl: draftCatPhoto ?? existing?.image_data_url ?? null,
         });
         model.draftCatBarcode = "";
         model.draftCatName = "";
-        model.draftCatPrice = "";
-        model.draftPhotoDataUrl = null;
+        draftCatPhoto = null;
         model.products = await listProducts(model.productSearch);
         render();
         showToast(`Artikl "${name}" spremljen!`);
@@ -2023,6 +2449,12 @@ function bindEvents(): void {
   if (btnToggleShared && sharedTarget) {
     btnToggleShared.onclick = async () => {
       if (model.shareBusy) return;
+      // Sharing makes a new copy of the list; cart lines of the old one would no longer mark it bought.
+      const ids = new Set(sharedTarget.items.map(i => i.id));
+      if (model.cart.some(line => ids.has(cartOrigins.get(line.id) ?? -1))) {
+        showToast("U košarici su artikli s ovog popisa. Spremi račun ili isprazni košaricu, pa onda promijeni dijeljenje.");
+        return;
+      }
       const share = !sharedTarget.shared;
       model.shareBusy = true;
       render();
@@ -2066,6 +2498,8 @@ function bindEvents(): void {
         model.lists = result.lists ?? [result.created, ...model.lists.filter(list => list.id !== result.created.id)];
         model.draftNewList = "";
         model.draftNewListShared = false;
+        model.draftNewListStoreId = null;
+        model.draftPlanStore = null;
         model.newListOpen = false;
         refreshNote = result.refreshError ? "Popis je spremljen. Ostale popise trenutačno nije moguće osvježiti." : "";
       } catch (error) {
@@ -2132,24 +2566,37 @@ function bindEvents(): void {
   if (btnAddPlanned && activePlanList) {
     btnAddPlanned.onclick = async () => {
       const name = (inpPlanName?.value ?? model.draftPlanName).trim();
-      const qty = Number.parseFloat(inpPlanQty?.value ?? model.draftPlanQty) || 1;
+      const qty = parseQuantity(inpPlanQty?.value ?? model.draftPlanQty);
       const unit = ((inpPlanUnit?.value as Unit) ?? model.draftPlanUnit) || "kom";
-      const priceCents = parseEuroToCents(inpPlanPrice?.value ?? model.draftPlanPrice);
+      const priceCents = parseEuroCents(inpPlanPrice?.value ?? model.draftPlanPrice);
       if (!name) return;
-      await addPlannedItem({
-        listId: activePlanList.id,
-        name,
-        quantity: qty,
-        unit,
-        estimatedPriceCents: priceCents,
-        storeName: inpPlanStore?.value ?? planStore(activePlanList),
-      });
+      if (qty === null) return showToast("Količina mora biti veća od nule, npr. 1 ili 0,5.");
+      if (priceCents === null) return showToast("Cijena nije ispravna. Upiši je ovako: 2,49");
+      if (addingPlanned) return;
+      addingPlanned = true;
+      if (inpPlanName) inpPlanName.value = "";
+      try {
+        await addPlannedItem({
+          listId: activePlanList.id,
+          name,
+          quantity: qty,
+          unit,
+          estimatedPriceCents: priceCents,
+          storeName: inpPlanStore?.value ?? planStore(activePlanList),
+        });
+      } catch (error) {
+        addingPlanned = false;
+        if (inpPlanName) inpPlanName.value = name;
+        showToast(`${name} nije dodan na popis: ${error}`);
+        return;
+      }
       model.draftPlanName = "";
       model.draftPlanQty = "1";
       model.draftPlanUnit = "kom";
       model.draftPlanPrice = "";
       resetQuickFind();
-      model.lists = await listShoppingLists();
+      model.lists = await listShoppingLists().catch(() => model.lists);
+      addingPlanned = false;
       render();
       document.getElementById("inp-plan-name")?.focus();
     };
@@ -2158,7 +2605,13 @@ function bindEvents(): void {
   document.querySelectorAll<HTMLInputElement>("[data-toggle-plan]").forEach((chk) => {
     chk.onchange = async () => {
       const before = model.lists;
-      await togglePlannedItem(Number(chk.dataset.togglePlan), chk.checked);
+      try {
+        await togglePlannedItem(Number(chk.dataset.togglePlan), chk.checked);
+      } catch (error) {
+        chk.checked = !chk.checked;
+        showToast(`Kvačica nije spremljena: ${error}`);
+        return;
+      }
       model.lists = await listShoppingLists();
       renderInPlace();
       const finished = newlyFinished(before);
@@ -2177,6 +2630,7 @@ function bindEvents(): void {
     button.onclick = () => { editingPlanItemId = null; renderInPlace(); };
   });
   const planEditForm = document.getElementById("plan-edit-form") as HTMLFormElement | null;
+  const afterPlanEdit = async () => { await syncWaitingLines(); persistCart(); };
   const planEditItem = editingPlanItem();
   if (planEditForm && planEditItem) planEditForm.onsubmit = async event => {
     event.preventDefault();
@@ -2191,6 +2645,7 @@ function bindEvents(): void {
     }
     editingPlanItemId = null;
     model.lists = await listShoppingLists();
+    await afterPlanEdit();
     renderInPlace();
   };
 
@@ -2198,7 +2653,15 @@ function bindEvents(): void {
     btn.onclick = async () => {
       const syncId = btn.dataset.removePlan;
       if (!syncId) return;
-      await removePlannedItem(syncId);
+      btn.disabled = true;
+      try {
+        await removePlannedItem(syncId);
+      } catch (error) {
+        btn.disabled = false;
+        showToast(`Artikl nije uklonjen: ${error}`);
+        return;
+      }
+      editingPlanItemId = null;
       model.lists = await listShoppingLists();
       renderInPlace();
     };
@@ -2206,15 +2669,40 @@ function bindEvents(): void {
 
   const btnTransferCart = document.getElementById("btn-transfer-cart");
   if (btnTransferCart && activePlanList) {
-    btnTransferCart.onclick = () => void startShopping(activePlanList, null);
+    btnTransferCart.onclick = () => {
+      const left = storesLeft(activePlanList.items);
+      const listStore = model.stores.find(s => s.id === activePlanList.store_id);
+      // Items of one store, or a list made for one store: straight there. Otherwise ask where.
+      const ownOf = (key: string) => model.stores.filter(s => storeKey(s.name) === key);
+      const single = left.length === 1 && ownOf(left[0].key).length === 1 ? ownOf(left[0].key)[0] : undefined;
+      const only = single ? { key: left[0].key, label: single.name, storeId: single.id }
+        : !left.length && listStore ? { key: storeKey(listStore.name), label: listStore.name, storeId: listStore.id }
+        : !left.length && model.stores.length === 1 ? { key: storeKey(model.stores[0].name), label: model.stores[0].name, storeId: model.stores[0].id }
+        : null;
+      if (only) {
+        void startShopping(activePlanList.id, only.key, only.label, only.storeId);
+        return;
+      }
+      shopChooserListId = shopChooserListId === activePlanList.id ? null : activePlanList.id;
+      renderInPlace();
+    };
   }
   if (activePlanList) {
-    document.querySelectorAll<HTMLButtonElement>("[data-shop-group]").forEach(button => {
-      button.onclick = () => {
-        const group = groupByStore(activePlanList.items).find(g => g.key === button.dataset.shopGroup);
-        if (group) void startShopping(activePlanList, group);
-      };
+    document.querySelectorAll<HTMLButtonElement>("[data-shop-at]").forEach(button => {
+      button.onclick = () => void startShopping(activePlanList.id, button.dataset.shopAt || null, button.dataset.shopLabel ?? "", button.dataset.shopStore ? Number(button.dataset.shopStore) : null);
     });
+    const newStoreName = document.getElementById("shop-new-store-name") as HTMLInputElement | null;
+    if (newStoreName) newStoreName.oninput = () => { shopNewStoreName = newStoreName.value; };
+    const details = document.getElementById("plan-details") as HTMLDetailsElement | null;
+    if (details) details.ontoggle = () => { planDetailsOpen = details.open; };
+    const newStoreForm = document.getElementById("shop-new-store") as HTMLFormElement | null;
+    if (newStoreForm) newStoreForm.onsubmit = event => {
+      event.preventDefault();
+      const name = (document.getElementById("shop-new-store-name") as HTMLInputElement).value.trim();
+      if (!name) return showToast("Upiši naziv trgovine u kojoj si.");
+      shopNewStoreName = "";
+      void startShopping(activePlanList.id, storeKey(name), name);
+    };
   }
 
   const receiptSearchInp = document.getElementById("receipt-search") as HTMLInputElement | null;
@@ -2256,6 +2744,7 @@ function bindEvents(): void {
     btn.onclick = () => {
       const id = Number(btn.dataset.receiptId);
       model.selectedReceipt = model.receipts.find((r) => r.id === id) ?? null;
+      confirmDeleteReceipt = false;
       render();
     };
   });
@@ -2900,9 +3389,94 @@ document.addEventListener("click", event => {
   void openUrl(link.href).catch(error => showToast(`Poveznica se nije otvorila: ${error}`));
 });
 
+/**
+ * Android Natrag: first closes the camera or an open window, then returns to the
+ * lists, and only from the lists leaves the app (the cart is kept on the device).
+ */
+async function handleBack(): Promise<void> {
+  if (nativeScannerActive) { nativeScanCancelled = true; stopScannerCamera(); return; }
+  if (model.scannerOpen) { stopScannerCamera(); model.scannerOpen = false; render(); return; }
+  if (model.pairingOpen) { await cancelPairing(); return; }
+  if (editingCartItemId || editingPlanItemId !== null || model.selectedReceipt || model.accessMember || model.removalMember
+    || confirmRemoveStore !== null || model.confirmDeleteListId !== null || shopChooserListId !== null || model.newListOpen
+    || confirmEmptyCart || confirmDeleteReceipt) {
+    shopChooserListId = null;
+    model.newListOpen = false;
+    confirmEmptyCart = false;
+    editingCartItemId = null;
+    editingPlanItemId = null;
+    model.selectedReceipt = null;
+    confirmDeleteReceipt = false;
+    model.accessMember = null;
+    model.removalMember = null;
+    confirmRemoveStore = null;
+    model.confirmDeleteListId = null;
+    renderInPlace();
+    return;
+  }
+  if (model.tab !== "planer") {
+    leavePage("planer");
+    syncDetailsOpen = false;
+    model.tab = "planer";
+    render();
+    return;
+  }
+  await exitApp(0).catch(() => {});
+}
+
+/** True when fresh data arrived while the user was typing or in a window; shown at the next chance. */
+let viewStale = false;
+
+/**
+ * Reads lists and stores again (and receipts and products when asked), as a family
+ * member's device may have changed them. Redraws only when the user is not typing or
+ * in an open window; otherwise as soon as they leave the field.
+ */
+async function refreshFromOtherDevices(full = false): Promise<void> {
+  // A read that started before the user's own change must not undo it on screen.
+  const listsBefore = model.lists;
+  let lists: ShoppingList[], stores: Store[];
+  try {
+    [lists, stores] = await Promise.all([listShoppingLists(), listStores()]);
+    if (full) {
+      const [receipts, products] = await Promise.all([listReceipts(), listProducts(model.productSearch)]);
+      if (receipts.length !== model.receipts.length || receipts[0]?.sync_id !== model.receipts[0]?.sync_id) {
+        model.receipts = receipts;
+        viewStale = true;
+      }
+      model.products = products;
+    }
+  } catch {
+    return;
+  }
+  if (model.lists !== listsBefore) return;
+  if (JSON.stringify(lists) === JSON.stringify(model.lists) && JSON.stringify(stores) === JSON.stringify(model.stores) && !viewStale) return;
+  model.lists = lists;
+  model.stores = stores;
+  keepPurchaseStore(stores);
+  // Lines still waiting follow the list's amounts; a line whose item someone else bought only says so.
+  await syncWaitingLines();
+  viewStale = true;
+  redrawIfIdle();
+}
+
+/** Redraws fresh data unless the user is typing or in an open window. */
+function redrawIfIdle(): void {
+  if (!viewStale) return;
+  const active = document.activeElement;
+  const typing = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement || active instanceof HTMLSelectElement;
+  const windowOpen = editingCartItemId || editingPlanItemId !== null || model.selectedReceipt || model.pairingOpen || model.scannerOpen || receiptSaving || addingPlanned;
+  if (typing || windowOpen) return;
+  viewStale = false;
+  renderInPlace();
+}
+
 async function init() {
+  // The cart first, so a failing call below cannot leave an empty cart that overwrites it.
+  restoreCart();
   try {
     model.stores = await listStores();
+    keepPurchaseStore(model.stores);
     model.products = await listProducts();
     model.receipts = await listReceipts();
     model.lists = await listShoppingLists();
@@ -2916,13 +3490,20 @@ async function init() {
     model.canShareLists = await getPairStatus().then(status => status?.can_admit ?? false).catch(() => false);
     const pbUrl = await getPocketbaseUrl();
     if (pbUrl) model.pocketbaseUrl = pbUrl;
-    void listenLanStatusChanged((st) => {
-      model.lanStatus = st;
-      render();
-    }).catch(() => {});
   } catch (e) {
     console.error("Init error:", e);
   }
+  // Listeners even when a call above failed: Natrag and fresh data must keep working.
+  void onBackButtonPress(() => { void handleBack(); }).catch(() => {});
+  void listenLanStatusChanged((st) => {
+    model.lanStatus = st;
+    render();
+    void refreshFromOtherDevices();
+  }).catch(() => {});
+  void listenDataChanged(() => void refreshFromOtherDevices(true)).catch(() => {});
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") void refreshFromOtherDevices(true); });
+  document.addEventListener("focusout", () => window.setTimeout(redrawIfIdle, 400));
+  window.setInterval(() => { if (document.visibilityState === "visible") void refreshFromOtherDevices(); }, 15_000);
   render();
 }
 

@@ -22,7 +22,6 @@ const isTauri = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in 
 export interface PriceSource {chain:string;label:string;url:string;price_date:string;branch_key?:string;postal_code?:string|null;}
 export interface RetailProduct {name:string;barcode:string|null;brand:string;package:string;price_cents:number;special_price_cents?:number|null;unit_price_cents?:number|null;unit_basis?:string|null;}
 export interface RetailResults {source:PriceSource;fetched_at:string;products:RetailProduct[];total_matches:number;}
-export interface CsvMapping {delimiter:number;name:number;price:number;barcode:number|null;brand:number|null;quantity:number|null;unit:number|null;unit_price?:number|null;unit_price_basis?:number|null;special_price?:number|null;}
 /** A branch chosen once; the app finds its price list for the current day. */
 export interface HomeBranch {chain:string;branch_key:string;label:string;}
 export interface BranchSearch {chain:string;branch_label:string;results:RetailResults|null;error:string|null;}
@@ -45,19 +44,6 @@ export async function retailSearchHome(query:string,chains:string[]|null):Promis
   if (!isTauri()) return [];
   return invoke<BranchSearch[]>("retail_search_home",{query,chains});
 }
-export interface CsvInspection {headers:string[];sample:string[][];delimiter:number;suggested:CsvMapping|null;}
-export async function inspectPriceCsv(bytes:number[]):Promise<CsvInspection> {
-  return invoke<CsvInspection>("inspect_price_csv",{bytes});
-}
-export async function readPriceCsv(bytes:number[],mapping:CsvMapping):Promise<RetailProduct[]> {
-  return invoke<RetailProduct[]>("read_price_csv",{bytes,mapping});
-}
-export async function retailSources(chain:string):Promise<PriceSource[]> {
-  return invoke<PriceSource[]>("retail_sources",{chain});
-}
-export async function retailSearch(sourceUrl:string,query:string):Promise<RetailResults> {
-  return invoke<RetailResults>("retail_search",{sourceUrl,query});
-}
 
 export interface IdentityConflict {
   entity: "stores" | "products";
@@ -78,6 +64,20 @@ export function formatCents(cents: number): string {
   if (!Number.isSafeInteger(cents)) return "—";
   const value = BigInt(cents < 0 ? -cents : cents);
   return `${cents < 0 ? "-" : ""}${value / 100n},${(value % 100n).toString().padStart(2, "0")} €`;
+}
+
+/**
+ * Euros as people type them ("12,49", "1.234,56", "3.49") in cents. Empty is 0;
+ * null means it is no amount: a minus, letters or more than two decimals.
+ */
+export function parseEuroCents(raw: string): number | null {
+  let text = raw.replace(/[\s€]/g, "");
+  if (!text) return 0;
+  // With a decimal comma, dots only group thousands.
+  if (text.includes(",")) text = text.replace(/\.(?=\d{3}(?:\D|$))/g, "").replace(",", ".");
+  if (!/^\d+(\.\d{1,2})?$/.test(text)) return null;
+  const cents = Math.round(Number(text) * 100);
+  return Number.isSafeInteger(cents) ? cents : null;
 }
 
 export function calcLineCents(qty: number, unit: Unit, priceCents: number): number {
@@ -103,6 +103,16 @@ export async function listStores(): Promise<Store[]> {
 
 export async function addStore(name: string, location: string, color: string): Promise<Store> {
   return invoke<Store>("add_store", { name, location, color });
+}
+
+/** Removes a store from the user's stores; its receipts keep its name. */
+export async function archiveStore(syncId: string): Promise<void> {
+  return invoke<void>("archive_store", { syncId });
+}
+
+/** Removes a saved receipt from the receipts and the spending total, on every own device. */
+export async function archiveReceipt(syncId: string): Promise<void> {
+  return invoke<void>("archive_receipt", { syncId });
 }
 
 export async function listProducts(search?: string): Promise<Product[]> {
@@ -482,6 +492,12 @@ export async function stopLanSync(): Promise<LanServiceStatus> {
 
 export async function setLanPaused(paused: boolean): Promise<LanServiceStatus> {
   return invoke<LanServiceStatus>("set_lan_paused", { paused });
+}
+
+/** Another device's changes were written here by the background exchange. */
+export async function listenDataChanged(handler: () => void): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  return listen("data-changed", () => handler());
 }
 
 export async function listenLanStatusChanged(

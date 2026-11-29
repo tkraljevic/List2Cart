@@ -1,4 +1,4 @@
-import type { Product } from "../../types";
+import type { Product, Store } from "../../types";
 import type { BranchSearch, ChainSources, HomeBranch, PriceSource, RetailProduct } from "../../api";
 import { formatCents } from "../../api";
 
@@ -209,6 +209,8 @@ export interface QuickFindContext {
   local: Product[];
   home: readonly HomeBranch[];
   escape: Escape;
+  /** False where choosing stores would not help, e.g. a purchase in a shop without a price list. */
+  offerSetup?: boolean;
 }
 
 const priceHtml = (o: Offer, escape: Escape) => {
@@ -226,10 +228,22 @@ export function archiveNote(results: readonly BranchSearch[], escape: Escape): s
   return ` Podaci za ${escape(archived.map(r => chainName(r.chain)).join(", "))}: dnevna arhiva <a href="https://cijene.dev" target="_blank" rel="noreferrer">cijene.dev</a> od ${escape(dates.map(day).join(", "))}`;
 }
 
+function localHtml(ctx: QuickFindContext): string {
+  const { escape } = ctx;
+  return ctx.local.length ? `<p class="qf-head">Tvoji artikli</p>${ctx.local.map(p => `<div class="qf-row"><span class="item-copy"><span class="item-title">${escape(p.name)}</span><span class="item-sub">${p.last_price_cents ? `zadnje: ${escape(p.last_store_name || "nepoznata trgovina")} ${escape(formatCents(p.last_price_cents))}` : "bez zabilježene cijene"}</span></span><button class="btn btn-outline qf-add" type="button" data-qf-local="${escape(p.barcode)}" aria-label="Dodaj ${escape(p.name)}">+</button></div>`).join("")}` : "";
+}
+
 export function renderQuickFind(state: QuickFindState, ctx: QuickFindContext): string {
   const { escape } = ctx;
-  if (state.query.trim().length < 2) return "";
-  const local = ctx.local.length ? `<p class="qf-head">Tvoji artikli</p>${ctx.local.map(p => `<div class="qf-row"><span class="item-copy"><span class="item-title">${escape(p.name)}</span><span class="item-sub">${p.last_price_cents ? `zadnje: ${escape(p.last_store_name || "nepoznata trgovina")} ${escape(formatCents(p.last_price_cents))}` : "bez zabilježene cijene"}</span></span><button class="btn btn-outline qf-add" type="button" data-qf-local="${escape(p.barcode)}" aria-label="Dodaj ${escape(p.name)} na popis">+</button></div>`).join("")}` : "";
+  const setup = ctx.offerSetup ?? true;
+  if (!ctx.home.length && !setup) {
+    return state.query.trim().length < 2 || !ctx.local.length ? "" : `<div class="quick-find" aria-label="Prijedlozi za ${escape(state.query)}">${localHtml(ctx)}</div>`;
+  }
+  // Before typing, say where the search looks, so it is clear the field searches the chosen stores.
+  if (state.query.trim().length < 2) return ctx.home.length
+    ? `<div class="row space-between qf-actions"><p class="item-sub">Tražim u tvojim trgovinama: ${escape([...new Set(ctx.home.map(h => chainName(h.chain)))].join(", "))}</p><button class="text-button" type="button" data-qf-setup>Moje trgovine</button></div>`
+    : `<div class="row-wrap qf-actions"><button class="btn btn-outline" type="button" data-qf-setup>Odaberi svoje trgovine</button><span class="item-sub">Odaberi ih jednom, pa se cijene traže same dok tipkaš.</span></div>`;
+  const local = localHtml(ctx);
   let results = "";
   if (state.busy) results = `<p class="item-sub" role="status">Tražim u cjenicima…</p>`;
   else if (state.error) results = `<p class="error-inline" role="alert">${escape(state.error)}</p>`;
@@ -237,15 +251,16 @@ export function renderQuickFind(state: QuickFindState, ctx: QuickFindContext): s
     const offers = rankOffers(state.results).slice(0, 25);
     const failed = state.results.filter(r => r.error).map(r => `${chainName(r.chain)}: ${r.error}`);
     results = (offers.length
-      ? offers.map((o, i) => `<div class="qf-row"><span class="item-copy"><span class="item-title">${escape(o.product.name)}</span><span class="item-sub"><strong>${escape(chainName(o.chain))}</strong>${o.product.package ? ` · ${escape(o.product.package)}` : ""}${o.product.special_price_cents ? " · akcija" : ""}</span></span>${priceHtml(o, escape)}<button class="btn btn-outline qf-add" type="button" data-qf-offer="${i}" aria-label="Dodaj ${escape(o.product.name)} na popis">+</button></div>`).join("")
+      ? offers.map((o, i) => `<div class="qf-row"><span class="item-copy"><span class="item-title">${escape(o.product.name)}</span><span class="item-sub"><strong>${escape(chainName(o.chain))}</strong>${o.product.package ? ` · ${escape(o.product.package)}` : ""}${o.product.special_price_cents ? " · akcija" : ""}</span></span>${priceHtml(o, escape)}<button class="btn btn-outline qf-add" type="button" data-qf-offer="${i}" aria-label="Dodaj ${escape(o.product.name)}">+</button></div>`).join("")
+      : failed.length === state.results.length ? `<p class="item-sub" role="status">Cijene se sad ne mogu dohvatiti. Provjeri internet pa upiši naziv ponovno.</p>`
       : `<p class="item-sub">U tvojim poslovnicama nema proizvoda s tim nazivom.</p>`)
-      + (failed.length ? `<p class="item-sub" role="status">Nije pretraženo: ${escape(failed.join("; "))}</p>` : "")
+      + (failed.length && failed.length < state.results.length ? `<p class="item-sub" role="status">Nije pretraženo: ${escape(failed.join("; "))}</p>` : "")
       + `<p class="item-sub">Cijene su iz javnih cjenika trgovaca i ne jamče da je proizvod na polici.${archiveNote(state.results, escape)}</p>`;
   }
   // Prices are looked up by themselves while the user types; without saved branches there is nothing to look in.
   const prices = ctx.home.length
-    ? `<div class="row space-between qf-actions"><p class="qf-head">Cijene u tvojim trgovinama</p><button class="text-button" type="button" data-qf-setup>Moje poslovnice</button></div>${results}`
-    : `<div class="row-wrap qf-actions"><button class="btn btn-outline" type="button" data-qf-setup>Odaberi svoje poslovnice</button><span class="item-sub">Odaberi ih jednom, pa se cijene traže same dok tipkaš.</span></div>`;
+    ? `<div class="row space-between qf-actions"><p class="qf-head">Cijene u tvojim trgovinama</p><button class="text-button" type="button" data-qf-setup>Moje trgovine</button></div>${results}`
+    : `<div class="row-wrap qf-actions"><button class="btn btn-outline" type="button" data-qf-setup>Odaberi svoje trgovine</button><span class="item-sub">Odaberi ih jednom, pa se cijene traže same dok tipkaš.</span></div>`;
   return `<div class="quick-find" aria-label="Prijedlozi za ${escape(state.query)}">${local}${prices}</div>`;
 }
 
@@ -258,7 +273,8 @@ export interface BranchSetupState {
   picked: Record<string, string>;
 }
 
-export function renderBranchSetup(state: BranchSetupState, home: readonly HomeBranch[], escape: Escape): string {
+/** Picking a branch of each chain near a place; the saved ones are listed with the user's stores. */
+export function renderBranchSetup(state: BranchSetupState, escape: Escape, savedChains: readonly string[] = []): string {
   const near = state.all && state.place.trim() ? branchesNear(state.all, state.place) : null;
   const field = (chain: string) => {
     const options = near?.get(chain) ?? [];
@@ -275,26 +291,55 @@ export function renderBranchSetup(state: BranchSetupState, home: readonly HomeBr
     ? `<div class="row-wrap branch-picks">${CHAINS.map(field).join("")}</div>`
       + (others.length ? `<p class="qf-head">Ostali lanci u tom mjestu</p><p class="item-sub">Podaci iz dnevne arhive <a href="https://cijene.dev" target="_blank" rel="noreferrer">cijene.dev</a>, obično od jučer ili od danas poslijepodne. Pri prvoj pretrazi preuzima se cijeli cjenik lanca, kod velikih i do 12 MB.</p><div class="row-wrap branch-picks">${others.map(field).join("")}</div>` : "")
     : "";
-  const saved = home.length ? `<p class="qf-head">Spremljene poslovnice</p>${home.map(h => `<div class="qf-row"><span class="item-copy"><span class="item-title">${escape(chainName(h.chain))}</span><span class="item-sub">${escape(branchName(h.label))}</span></span><button class="icon-button btn-danger-ghost" type="button" data-branch-remove="${escape(h.chain)}" aria-label="Ukloni poslovnicu ${escape(chainName(h.chain))}">×</button></div>`).join("")}` : "";
-  return `<section class="card no-print" id="branch-setup" aria-label="Moje poslovnice"><div class="row space-between"><h2>Moje poslovnice</h2><button class="icon-button" type="button" data-branch-close aria-label="Zatvori odabir poslovnica">×</button></div>
-    <p class="item-sub">Upiši grad ili poštanski broj. Za svaki lanac predložit ćemo poslovnicu u tom mjestu; spremaju se jednom, a cjenik se svaki dan nađe sam.</p>
+  return `<section class="card no-print" id="branch-setup" aria-label="Odabir poslovnica"><h2>Odaberi poslovnice</h2>
+    <p class="item-sub">Upiši grad ili poštanski broj, pa uz lance u kojima kupuješ odaberi poslovnicu. Sprema se jednom, a cjenik se svaki dan nađe sam.</p>
     <form id="branch-place-form" class="row-wrap"><input id="branch-place" style="flex:1 1 220px;" aria-label="Grad ili poštanski broj" placeholder="Npr. Zagreb ili 10000" value="${escape(state.place)}" ${state.busy ? "disabled" : ""} /><button class="btn btn-outline" type="submit" ${state.busy ? "disabled" : ""}>${state.busy ? "Učitavam poslovnice…" : "Pronađi poslovnice"}</button></form>
     ${state.error ? `<p class="error-inline" role="alert">${escape(state.error)}</p>` : ""}
-    ${chains ? `${chains}<button class="btn btn-primary" type="button" data-branch-save ${state.busy || !Object.values(state.picked).some(Boolean) ? "disabled" : ""}>Spremi poslovnice</button>` : ""}
-    ${saved}</section>`;
+    ${chains ? `${chains}<button class="btn btn-primary" type="button" data-branch-save ${state.busy || !Object.entries(state.picked).some(([chain, url]) => url || savedChains.includes(chain)) ? "disabled" : ""}>Spremi poslovnice</button>` : ""}</section>`;
+}
+
+export interface StoreRow {
+  name: string;
+  /** The user's own store; null for a saved branch whose chain has none yet. */
+  store: Store | null;
+  branch: HomeBranch | null;
+}
+
+/** The user's stores, each with the branch saved for its chain. */
+export function myStoreRows(stores: readonly Store[], home: readonly HomeBranch[]): StoreRow[] {
+  const rows: StoreRow[] = stores.map(store => {
+    const chain = chainForStoreName(store.name);
+    return { name: store.name, store, branch: (chain && home.find(h => h.chain === chain)) || null };
+  });
+  for (const branch of home) {
+    if (!rows.some(r => r.branch?.chain === branch.chain)) rows.push({ name: chainName(branch.chain), store: null, branch });
+  }
+  return rows;
+}
+
+/** Chains with a saved branch but no store of the user's own: a purchase and a receipt need one. */
+export function chainsWithoutStore(stores: readonly Store[], home: readonly HomeBranch[]): string[] {
+  const owned = new Set(stores.map(s => chainForStoreName(s.name)));
+  return home.map(h => h.chain).filter(chain => !owned.has(chain));
+}
+
+/** The branch saved for the chain of a store, if any. */
+export function homeBranchFor(storeName: string, home: readonly HomeBranch[]): HomeBranch | undefined {
+  const chain = chainForStoreName(storeName);
+  return chain ? home.find(h => h.chain === chain) : undefined;
 }
 
 /**
- * First branch near the place for each chain read directly, so saving takes one
- * click. A chain from the cijene.dev archive is picked only if it is already saved:
- * each one costs a download of its whole price list.
+ * Branches picked in advance: the saved one of each chain, or the nearest one of a
+ * chain the user already has among their stores. Every other chain starts as
+ * "Ne koristim", so one tap on Spremi does not add chains the user never shops at.
  */
-export function suggestPicks(all: readonly ChainSources[], place: string, home: readonly HomeBranch[]): Record<string, string> {
+export function suggestPicks(all: readonly ChainSources[], place: string, home: readonly HomeBranch[], ownChains: readonly string[] = []): Record<string, string> {
   const picks: Record<string, string> = {};
   for (const [chain, sources] of branchesNear(all, place)) {
     const saved = home.find(h => h.chain === chain);
     const current = saved && sources.find(s => s.branch_key === saved.branch_key);
-    const first = current ?? (isArchiveChain(chain) && !saved ? undefined : sources[0]);
+    const first = current ?? (saved || ownChains.includes(chain) ? sources[0] : undefined);
     if (first) picks[chain] = first.url;
   }
   return picks;

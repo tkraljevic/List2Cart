@@ -17,6 +17,23 @@ impl Drop for TestDir {
     }
 }
 
+/// A signed store record written as it is, even if an active store has the name.
+fn insert_store_record(db: &Database, name: &str, location: &str) -> Store {
+    let id = Uuid::new_v4().to_string();
+    db.conn
+        .execute(
+            "INSERT INTO stores(sync_id,name,location,color,updated_at) VALUES (?1,?2,?3,'#000000',?4)",
+            params![id, name, location, Utc::now().to_rfc3339()],
+        )
+        .unwrap();
+    db.record_snapshot(&db.conn, "stores", &id).unwrap();
+    db.list_stores()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.sync_id == id)
+        .unwrap()
+}
+
 fn versions(db: &Database) -> Vec<Version> {
     compute_delta(&db.conn, &BTreeMap::new(), 10000).unwrap()
 }
@@ -31,7 +48,7 @@ fn original_author_upgrades_legacy_receipt_manifest_once_on_reopen() {
     let dir = TestDir::new();
     let path = dir.0.join("old-receipt.sqlite");
     let db = Database::open(&path).unwrap();
-    let store = db.list_stores().unwrap().remove(0);
+    let store = db.add_store("Konzum", "Zagreb", "#DC2626").unwrap();
     let receipt = db.save_receipt(store.id, &store.name, &[], 0).unwrap();
     let (payload, _) = snapshot(&db.conn, "receipts", &receipt.sync_id).unwrap();
     let mut payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
@@ -61,7 +78,7 @@ fn original_author_upgrades_legacy_receipt_manifest_once_on_reopen() {
 fn interrupted_receipt_transfer_resumes_after_disk_reopen_without_partial_display() {
     let source = Database::open_in_memory().unwrap();
     let replica = join_for_test(&source);
-    let store = source.list_stores().unwrap().remove(0);
+    let store = source.add_store("Konzum", "Zagreb", "#DC2626").unwrap();
     source
         .save_receipt(
             store.id,
@@ -307,7 +324,8 @@ fn reviewed_conflict_resolution_is_signed_atomic_and_replicates_without_rewritin
     let source = Database::open_in_memory().unwrap();
     let replica = join_for_test(&source);
     let keep = source.add_store("Duplicate", "Keep", "#000000").unwrap();
-    let other = source.add_store("Duplicate", "Other", "#000000").unwrap();
+    // add_store reuses a name, so the second record arrives as from another device.
+    let other = insert_store_record(&source, "Duplicate", "Other");
     let list = source
         .create_shopping_list("Historical reference", Some(other.id))
         .unwrap();
@@ -1732,7 +1750,7 @@ fn database_protected_bundle_round_trip_replay_and_tamper_rejection() {
 fn actual_local_commands_produce_full_signed_snapshots_and_replicate() {
     let a = Database::open_in_memory().unwrap();
     let b = join_for_test(&a);
-    let store = a.list_stores().unwrap().remove(0);
+    let store = a.add_store("Konzum", "Zagreb", "#DC2626").unwrap();
     let list = a.create_shopping_list("Tjedan", Some(store.id)).unwrap();
     let item = a
         .add_planned_item(list.id, Some("38501"), "Kruh", 1.5, Unit::Kom, 150)
@@ -1890,7 +1908,7 @@ fn item_version_written_before_stores_existed_reads_as_no_store() {
 #[test]
 fn ledger_failure_rolls_back_every_local_mutator() {
     let db = Database::open_in_memory().unwrap();
-    let store = db.list_stores().unwrap().remove(0);
+    let store = db.add_store("Konzum", "Zagreb", "#DC2626").unwrap();
     let list = db.create_shopping_list("test", None).unwrap();
     let item = db
         .add_planned_item(list.id, None, "Kruh", 1.0, Unit::Kom, 100)
@@ -1922,7 +1940,7 @@ fn ledger_failure_rolls_back_every_local_mutator() {
             .is_err()
     );
     assert_eq!(count(&db), before);
-    assert_eq!(db.list_stores().unwrap().len(), 5);
+    assert_eq!(db.list_stores().unwrap().len(), 1);
     assert!(db.get_product("bad").unwrap().is_none());
     assert!(db.list_receipts().unwrap().is_empty());
     let lists = db.list_shopping_lists().unwrap();
@@ -2106,7 +2124,7 @@ fn reversed_entity_delivery_resolves_store_receipt_item_and_product_price_depend
 #[test]
 fn late_receipt_failure_rolls_back_header_items_catalog_and_history() {
     let db = Database::open_in_memory().unwrap();
-    let store = db.list_stores().unwrap().remove(0);
+    let store = db.add_store("Konzum", "Zagreb", "#DC2626").unwrap();
     let before = count(&db);
     db.conn.execute_batch("CREATE TRIGGER fail_last_record BEFORE INSERT ON record_versions WHEN NEW.entity='price_history' BEGIN SELECT RAISE(ABORT,'late failure'); END;").unwrap();
     assert!(
@@ -2199,7 +2217,7 @@ fn legacy_import_does_not_admit_supplied_signatures_or_change_trust() {
 #[test]
 fn aggregate_overflow_is_rejected_atomically_for_lists_and_receipts() {
     let db = Database::open_in_memory().unwrap();
-    let store = db.list_stores().unwrap().remove(0);
+    let store = db.add_store("Konzum", "Zagreb", "#DC2626").unwrap();
     let list = db.create_shopping_list("limit", None).unwrap();
     db.add_planned_item(
         list.id,
@@ -2888,4 +2906,869 @@ fn unilateral_finish_recovery_recovers_via_tls_credentials_and_idempotent_repair
         admin.sync_identity().network_public_key
     );
     let _ = joiner_b64;
+}
+
+const TINY_PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
+fn cart_item(barcode: &str, name: &str, cents: i64, image: Option<&str>) -> CartItem {
+    CartItem {
+        id: "draft".into(),
+        barcode: barcode.into(),
+        name: name.into(),
+        quantity: 1.0,
+        unit: Unit::Kom,
+        unit_price_cents: cents,
+        total_cents: cents,
+        image_data_url: image.map(Into::into),
+    }
+}
+
+fn catalog_input<'a>(
+    barcode: &'a str,
+    name: &'a str,
+    cents: i64,
+    store: &'a str,
+) -> UpsertProductInput<'a> {
+    UpsertProductInput {
+        barcode,
+        name,
+        category: "Opce",
+        default_unit: Unit::Kom,
+        price_cents: cents,
+        store_name: store,
+        image_data_url: None,
+    }
+}
+
+/// Puts a control record in place of this device's own, as time or a peer left it.
+fn replace_own_trust_record(conn: &Connection, device: &str, ctrl: &ControlPayload) {
+    let (kind, issued, expires) = match ctrl {
+        ControlPayload::Membership(m) => ("membership", m.issued_at, m.expires_at),
+        ControlPayload::MemberRole(r) => ("member_role", r.issued_at, r.expires_at),
+        _ => unreachable!("only own membership and role"),
+    };
+    let changed = conn
+        .execute(
+            "UPDATE sync_trust_records SET raw_json=?1, issued_at=?2, expires_at=?3 WHERE kind=?4 AND subject_key=?5",
+            params![
+                serde_json::to_string(ctrl).unwrap(),
+                issued,
+                crate::acl_types::own_expiry::number(expires),
+                kind,
+                device
+            ],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "{kind}");
+}
+
+#[test]
+fn expired_own_membership_and_role_still_open_but_give_no_sync_credentials() {
+    let dir = TestDir::new();
+    let path = dir.0.join("expired.sqlite");
+    let db = Database::open(&path).unwrap();
+    db.create_shopping_list("Prije isteka", None).unwrap();
+    assert!(db.tls_credentials().unwrap().is_some());
+    let network =
+        NetworkKey::from_signing_key("List2Cart", db.identity.network_key.clone().unwrap());
+    let device = db.sync_identity().device_public_key;
+    let device_vk = db.identity.key.verifying_key();
+    let principal = db.identity.principal.clone();
+    let past = Validity {
+        issued_at: Utc::now().timestamp() - 7200,
+        valid_for_secs: 3600,
+    };
+    let membership = network
+        .admit_member(&device, &device_vk, "root", past)
+        .unwrap();
+    let role = issue_member_role(
+        &network,
+        &device,
+        &device_vk,
+        MemberRole::OwnDevice,
+        &principal,
+        "root",
+        past,
+    )
+    .unwrap();
+    replace_own_trust_record(&db.conn, &device, &ControlPayload::Membership(membership));
+    replace_own_trust_record(&db.conn, &device, &ControlPayload::MemberRole(role));
+    drop(db);
+
+    let reopened = Database::open(&path).unwrap();
+    assert_eq!(
+        reopened.list_shopping_lists().unwrap()[0].name,
+        "Prije isteka"
+    );
+    // Opening is not syncing: an expired membership presents no credentials.
+    assert!(reopened.tls_credentials().unwrap().is_none());
+    drop(reopened);
+
+    // A membership for another key is not a matter of time and still stops the open.
+    let stranger = generate_signing_key();
+    let forged = network
+        .admit_member(
+            &device,
+            &stranger.verifying_key(),
+            "root",
+            Validity {
+                issued_at: Utc::now().timestamp(),
+                valid_for_secs: 3600,
+            },
+        )
+        .unwrap();
+    let conn = Connection::open(&path).unwrap();
+    replace_own_trust_record(&conn, &device, &ControlPayload::Membership(forged));
+    drop(conn);
+    assert!(Database::open(&path).is_err());
+}
+
+#[test]
+fn duplicate_barcode_reads_the_newest_record_and_does_not_block_scanning_or_receipts() {
+    let db = Database::open_in_memory().unwrap();
+    let store = db.add_store("Konzum", "Zagreb", "#DC2626").unwrap();
+    let older = db
+        .upsert_product(&catalog_input("3859990001", "Starije", 100, &store.name))
+        .unwrap();
+    // The same barcode as a second record, as a paired own device brings it.
+    db.conn
+        .execute(
+            "INSERT INTO products(barcode,sync_id,name,updated_at) VALUES ('3859990001','zz-newer','Novije',?1)",
+            [(Utc::now() + chrono::Duration::seconds(5)).to_rfc3339()],
+        )
+        .unwrap();
+    db.record_snapshot(&db.conn, "products", "zz-newer")
+        .unwrap();
+    let conflict = |db: &Database| {
+        db.identity_conflicts()
+            .unwrap()
+            .into_iter()
+            .find(|g| g.entity == "products" && g.value == "3859990001")
+            .map(|g| g.sync_ids.len())
+    };
+    assert_eq!(conflict(&db), Some(2));
+
+    let scanned = db.get_product("3859990001").unwrap().unwrap();
+    assert_eq!(
+        (scanned.sync_id.as_str(), scanned.name.as_str()),
+        ("zz-newer", "Novije")
+    );
+    assert_eq!(
+        db.get_product_store_prices("3859990001").unwrap()[0].price_cents,
+        100
+    );
+
+    let receipt = db
+        .save_receipt(
+            store.id,
+            &store.name,
+            &[cart_item("3859990001", "Novije", 90, None)],
+            90,
+        )
+        .unwrap();
+    assert_eq!(db.list_receipts().unwrap()[0].sync_id, receipt.sync_id);
+    let written = db.get_product("3859990001").unwrap().unwrap();
+    assert_eq!(
+        (written.sync_id.as_str(), written.last_price_cents),
+        ("zz-newer", 90)
+    );
+    let untouched: i64 = db
+        .conn
+        .query_row(
+            "SELECT last_price_cents FROM products WHERE sync_id=?1",
+            [&older.sync_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(untouched, 100);
+    let price_id: String = db
+        .conn
+        .query_row(
+            "SELECT sync_id FROM price_history WHERE price_cents=90",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let (payload, _) = snapshot(&db.conn, "price_history", &price_id).unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(payload["product_sync_id"], "zz-newer");
+    let prices = db.get_product_store_prices("3859990001").unwrap();
+    assert_eq!((prices.len(), prices[0].price_cents), (1, 90));
+
+    // The catalog edits the same record, and the conflict is still there to merge.
+    db.upsert_product(&catalog_input("3859990001", "Ime iz kataloga", 0, ""))
+        .unwrap();
+    assert_eq!(
+        db.get_product("3859990001").unwrap().unwrap().name,
+        "Ime iz kataloga"
+    );
+    assert_eq!(conflict(&db), Some(2));
+}
+
+#[test]
+fn receipt_is_saved_without_a_picture_that_fails_its_check_but_the_catalog_refuses_it() {
+    use base64::Engine as _;
+    let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
+    big.resize(crate::content::MAX_CONTENT_BYTES + 1, 0);
+    let too_big = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&big)
+    );
+    let svg = "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=";
+    let db = Database::open_in_memory().unwrap();
+    let store = db.add_store("Konzum", "Zagreb", "#DC2626").unwrap();
+    let before = count(&db);
+    let refused = |image: &str| {
+        db.upsert_product(&UpsertProductInput {
+            image_data_url: Some(image),
+            ..catalog_input("3850000111", "Jogurt", 120, &store.name)
+        })
+        .unwrap_err()
+    };
+    assert!(
+        refused(&too_big).contains("1,5 MB"),
+        "{}",
+        refused(&too_big)
+    );
+    assert!(refused(svg).contains("PNG, JPEG"), "{}", refused(svg));
+    assert!(db.get_product("3850000111").unwrap().is_none());
+    assert_eq!(count(&db), before);
+
+    db.upsert_product(&UpsertProductInput {
+        image_data_url: Some(TINY_PNG),
+        ..catalog_input("3850000111", "Jogurt", 120, &store.name)
+    })
+    .unwrap();
+    let receipt = db
+        .save_receipt(
+            store.id,
+            &store.name,
+            &[
+                cart_item("3850000111", "Jogurt", 110, Some(&too_big)),
+                cart_item("3850000222", "Kruh", 150, Some(svg)),
+            ],
+            260,
+        )
+        .unwrap();
+    assert_eq!(receipt.items.len(), 2);
+    assert_eq!(db.list_receipts().unwrap()[0].items.len(), 2);
+    let kept = db.get_product("3850000111").unwrap().unwrap();
+    assert_eq!(kept.image_data_url.as_deref(), Some(TINY_PNG));
+    assert_eq!(kept.last_price_cents, 110);
+    let new = db.get_product("3850000222").unwrap().unwrap();
+    assert!(new.image_data_url.is_none());
+}
+
+#[test]
+fn adding_a_store_whose_name_exists_returns_that_store() {
+    let db = Database::open_in_memory().unwrap();
+    let konzum = db.add_store("Super Konzum", "Zagreb", "#DC2626").unwrap();
+    let before = count(&db);
+    let again = db.add_store("  super KONZUM ", "Split", "#000000").unwrap();
+    assert_eq!(again.sync_id, konzum.sync_id);
+    assert_eq!(
+        (again.location, again.color),
+        (konzum.location, konzum.color)
+    );
+    assert_eq!(count(&db), before);
+    assert_eq!(db.list_stores().unwrap().len(), 1);
+
+    let market = db.add_store("Đakovačka tržnica", "", "#123456").unwrap();
+    let same = db.add_store("đAKOVAČKA TRŽNICA", "Centar", "").unwrap();
+    assert_eq!(same.sync_id, market.sync_id);
+    assert_eq!(db.list_stores().unwrap().len(), 2);
+    // An archived store gives its name back.
+    db.archive_store(&market.sync_id).unwrap();
+    let reopened = db.add_store("Đakovačka tržnica", "", "#123456").unwrap();
+    assert_ne!(reopened.sync_id, market.sync_id);
+    assert_eq!(db.list_stores().unwrap().len(), 2);
+}
+
+#[test]
+fn zero_price_and_empty_store_keep_the_last_price_and_its_store() {
+    let db = Database::open_in_memory().unwrap();
+    let last = |db: &Database| {
+        let p = db.get_product("3851112223").unwrap().unwrap();
+        (p.last_price_cents, p.last_store_name)
+    };
+    db.upsert_product(&catalog_input("3851112223", "Kava", 149, "Super Konzum"))
+        .unwrap();
+    for (cents, store, expected) in [
+        (0, "", (149, "Super Konzum")),
+        (0, "Lidl", (149, "Super Konzum")),
+        (120, "", (120, "Super Konzum")),
+        (110, "Lidl", (110, "Lidl")),
+    ] {
+        db.upsert_product(&catalog_input("3851112223", "Kava", cents, store))
+            .unwrap();
+        assert_eq!(
+            last(&db),
+            (expected.0, expected.1.to_owned()),
+            "{cents} {store}"
+        );
+    }
+    let mut prices: Vec<_> = db
+        .get_product_store_prices("3851112223")
+        .unwrap()
+        .into_iter()
+        .map(|p| (p.store_name, p.price_cents))
+        .collect();
+    prices.sort();
+    assert_eq!(
+        prices,
+        vec![("Lidl".to_owned(), 110), ("Super Konzum".to_owned(), 149)]
+    );
+}
+
+#[test]
+fn archived_receipt_leaves_the_receipts_the_count_and_every_export() {
+    let a = Database::open_in_memory().unwrap();
+    let b = join_for_test(&a);
+    let store = a.add_store("Konzum", "Zagreb", "#DC2626").unwrap();
+    let save = |cents: i64| {
+        a.save_receipt(
+            store.id,
+            &store.name,
+            &[cart_item("3854440001", "Mlijeko", cents, None)],
+            cents,
+        )
+        .unwrap()
+    };
+    let kept = save(100);
+    let gone = save(200);
+    let broken = save(300);
+    let ids = [kept.id, gone.id, broken.id];
+    // A receipt whose items do not match its signed list counts as incomplete.
+    a.conn
+        .execute(
+            "UPDATE receipt_items SET archived=1 WHERE receipt_id=?1",
+            [broken.id],
+        )
+        .unwrap();
+    assert_eq!(a.incomplete_receipt_count().unwrap(), 1);
+    assert_eq!(a.receipts_for_export(&ids).unwrap().len(), 2);
+
+    a.archive_receipt(&gone.sync_id).unwrap();
+    a.archive_receipt(&broken.sync_id).unwrap();
+    assert!(a.archive_receipt(&gone.sync_id).is_err());
+    assert_eq!(a.incomplete_receipt_count().unwrap(), 0);
+    assert!(transfer(&a, &b).rejected.is_empty());
+    for db in [&a, &b] {
+        let shown: Vec<_> = db
+            .list_receipts()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.sync_id)
+            .collect();
+        assert_eq!(shown, vec![kept.sync_id.clone()]);
+    }
+    let exported = a.receipts_for_export(&ids).unwrap();
+    assert_eq!(exported.len(), 1);
+    assert_eq!(exported[0].sync_id, kept.sync_id);
+    assert!(
+        a.export_sync_bundle()
+            .unwrap()
+            .receipts
+            .iter()
+            .all(|r| r.sync_id == kept.sync_id)
+    );
+}
+
+#[test]
+fn archived_store_leaves_the_store_list_and_its_receipts_keep_its_name() {
+    let a = Database::open_in_memory().unwrap();
+    let b = join_for_test(&a);
+    let store = a.add_store("Mala trgovina", "kvart", "#123456").unwrap();
+    let receipt = a
+        .save_receipt(
+            store.id,
+            &store.name,
+            &[cart_item("3855550001", "Jaja", 250, None)],
+            250,
+        )
+        .unwrap();
+    let list = a
+        .create_shopping_list("Za malu trgovinu", Some(store.id))
+        .unwrap();
+    a.archive_store(&store.sync_id).unwrap();
+    assert!(a.archive_store(&store.sync_id).is_err());
+    assert!(transfer(&a, &b).rejected.is_empty());
+    for db in [&a, &b] {
+        assert!(
+            db.list_stores()
+                .unwrap()
+                .iter()
+                .all(|s| s.sync_id != store.sync_id)
+        );
+        let shown = db
+            .list_receipts()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.sync_id == receipt.sync_id)
+            .unwrap();
+        assert_eq!(shown.store_name, "Mala trgovina");
+        assert_eq!(shown.items.len(), 1);
+        assert_eq!(
+            db.receipts_for_export(&[shown.id]).unwrap()[0].store_name,
+            "Mala trgovina"
+        );
+    }
+    let list = a
+        .list_shopping_lists()
+        .unwrap()
+        .into_iter()
+        .find(|l| l.sync_id == list.sync_id)
+        .unwrap();
+    assert_eq!(list.store_name.as_deref(), Some("Mala trgovina"));
+}
+
+#[test]
+fn a_pulled_store_does_not_bring_back_an_archived_one() {
+    let db = Database::open_in_memory().unwrap();
+    let konzum = db.add_store("Super Konzum", "Zagreb", "#DC2626").unwrap();
+    let store = db.add_store("Mala trgovina", "kvart", "#123456").unwrap();
+    db.archive_store(&store.sync_id).unwrap();
+    let before = count(&db);
+    let stores = db.list_stores().unwrap().len();
+
+    // PocketBase still has the store it was sent before the archive.
+    assert!(
+        db.add_pulled_store(" mala TRGOVINA ", "kvart", "#123456")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db.list_stores()
+            .unwrap()
+            .iter()
+            .all(|s| s.name != "Mala trgovina")
+    );
+    assert_eq!(db.list_stores().unwrap().len(), stores);
+    assert_eq!(count(&db), before);
+
+    let same = db
+        .add_pulled_store("super konzum", "", "")
+        .unwrap()
+        .unwrap();
+    assert_eq!(same.sync_id, konzum.sync_id);
+    assert_eq!(count(&db), before);
+
+    let new = db
+        .add_pulled_store("Tržnica Đakovo", "Đakovo", "#654321")
+        .unwrap()
+        .unwrap();
+    assert_eq!(db.list_stores().unwrap().len(), stores + 1);
+    assert!(
+        db.list_stores()
+            .unwrap()
+            .iter()
+            .any(|s| s.sync_id == new.sync_id)
+    );
+    assert!(db.add_pulled_store("  ", "", "").is_err());
+}
+
+#[test]
+fn a_new_installation_has_no_stores_and_reopening_adds_none() {
+    let dir = TestDir::new();
+    let path = dir.0.join("fresh.sqlite");
+    let db = Database::open(&path).unwrap();
+    assert!(db.list_stores().unwrap().is_empty());
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert!(db.list_stores().unwrap().is_empty());
+    db.add_store("Konzum", "Zagreb", "#DC2626").unwrap();
+    drop(db);
+    let names: Vec<_> = Database::open(&path)
+        .unwrap()
+        .list_stores()
+        .unwrap()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(names, vec!["Konzum".to_owned()]);
+}
+
+#[test]
+fn archived_receipt_takes_its_prices_with_it_on_every_device() {
+    let a = Database::open_in_memory().unwrap();
+    let b = join_for_test(&a);
+    let konzum = a.add_store("Konzum", "Zagreb", "#DC2626").unwrap();
+    let lidl = a.add_store("Lidl", "Zagreb", "#D97706").unwrap();
+    // An older price typed in by hand stays when the receipt goes.
+    a.upsert_product(&catalog_input("3856660001", "Kava", 120, "Lidl"))
+        .unwrap();
+    let receipt = a
+        .save_receipt(
+            konzum.id,
+            &konzum.name,
+            &[
+                cart_item("3856660001", "Kava", 150, None),
+                cart_item("3856660002", "Čaj", 90, None),
+            ],
+            240,
+        )
+        .unwrap();
+    let last = |db: &Database, barcode: &str| {
+        let p = db.get_product(barcode).unwrap().unwrap();
+        (p.last_price_cents, p.last_store_name)
+    };
+    let prices = |db: &Database, barcode: &str| -> Vec<(String, i64)> {
+        db.get_product_store_prices(barcode)
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.store_name, p.price_cents))
+            .collect()
+    };
+    assert_eq!(last(&a, "3856660001"), (150, "Konzum".to_owned()));
+    // The receipt writes its prices at its own time.
+    let times = string_rows(
+        &a.conn,
+        "SELECT recorded_at FROM price_history WHERE store_name='Konzum'",
+    )
+    .unwrap();
+    assert_eq!(times, vec![receipt.created_at.clone(); 2]);
+    assert!(transfer(&a, &b).rejected.is_empty());
+    assert_eq!(last(&b, "3856660001"), (150, "Konzum".to_owned()));
+
+    a.archive_receipt(&receipt.sync_id).unwrap();
+    let archived_versions: i64 = a
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM price_history ph JOIN record_versions v
+               ON v.version_id=(SELECT MAX(version_id) FROM record_versions
+                                WHERE entity='price_history' AND entity_id=ph.sync_id)
+             WHERE ph.store_name='Konzum' AND ph.archived=1 AND v.archived=1 AND v.signature!=''",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(archived_versions, 2);
+    assert!(transfer(&a, &b).rejected.is_empty());
+    for db in [&a, &b] {
+        assert_eq!(last(db, "3856660001"), (120, "Lidl".to_owned()));
+        assert_eq!(last(db, "3856660002"), (0, String::new()));
+        assert_eq!(prices(db, "3856660001"), vec![("Lidl".to_owned(), 120)]);
+        assert!(prices(db, "3856660002").is_empty());
+        let konzum_count = db
+            .list_stores()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.sync_id == konzum.sync_id)
+            .unwrap()
+            .item_count;
+        assert_eq!(konzum_count, 0);
+    }
+
+    // A price typed in after the receipt is not the receipt's to take back.
+    let second = a
+        .save_receipt(
+            konzum.id,
+            &konzum.name,
+            &[cart_item("3856660001", "Kava", 160, None)],
+            160,
+        )
+        .unwrap();
+    a.upsert_product(&catalog_input("3856660001", "Kava", 130, ""))
+        .unwrap();
+    a.archive_receipt(&second.sync_id).unwrap();
+    assert_eq!(last(&a, "3856660001"), (130, "Konzum".to_owned()));
+    assert_eq!(prices(&a, "3856660001"), vec![("Lidl".to_owned(), 120)]);
+
+    // A receipt saved before prices carried its time keeps its prices.
+    let old = a
+        .save_receipt(
+            lidl.id,
+            &lidl.name,
+            &[cart_item("3856660003", "Sok", 200, None)],
+            200,
+        )
+        .unwrap();
+    let a_moment_later = (chrono::DateTime::parse_from_rfc3339(&old.created_at).unwrap()
+        + chrono::Duration::microseconds(7))
+    .to_rfc3339();
+    a.conn
+        .execute(
+            "UPDATE price_history SET recorded_at=?1 WHERE barcode='3856660003'",
+            [a_moment_later],
+        )
+        .unwrap();
+    a.archive_receipt(&old.sync_id).unwrap();
+    assert_eq!(last(&a, "3856660003"), (200, "Lidl".to_owned()));
+    assert_eq!(prices(&a, "3856660003"), vec![("Lidl".to_owned(), 200)]);
+    assert!(a.archive_receipt(&old.sync_id).is_err());
+}
+
+#[test]
+fn a_receipt_removed_on_the_other_device_takes_its_prices_when_both_have_a_store_of_the_name() {
+    let a = Database::open_in_memory().unwrap();
+    let b = join_for_test(&a);
+    // Each device added its own Konzum before they first exchanged; on B its own
+    // comes first.
+    let b_konzum = b.add_store("Konzum", "Split", "#000000").unwrap();
+    let konzum = a.add_store("Konzum", "Zagreb", "#DC2626").unwrap();
+    assert_ne!(b_konzum.sync_id, konzum.sync_id);
+    let receipt = a
+        .save_receipt(
+            konzum.id,
+            &konzum.name,
+            &[cart_item("3859990001", "Kava", 150, None)],
+            150,
+        )
+        .unwrap();
+    assert!(transfer(&a, &b).rejected.is_empty());
+    assert_eq!(
+        b.get_product_store_prices("3859990001").unwrap().len(),
+        1,
+        "B has the receipt's price"
+    );
+
+    b.archive_receipt(&receipt.sync_id).unwrap();
+    let reasons: Vec<String> = transfer(&b, &a)
+        .rejected
+        .into_iter()
+        .map(|r| r.reason)
+        .collect();
+    assert!(reasons.is_empty(), "{reasons:?}");
+    for db in [&a, &b] {
+        assert!(
+            db.get_product_store_prices("3859990001")
+                .unwrap()
+                .is_empty()
+        );
+        let p = db.get_product("3859990001").unwrap().unwrap();
+        assert_eq!((p.last_price_cents, p.last_store_name), (0, String::new()));
+        assert!(
+            db.list_receipts()
+                .unwrap()
+                .iter()
+                .all(|r| r.sync_id != receipt.sync_id)
+        );
+    }
+    // The price keeps the store it was signed with on both devices.
+    for db in [&a, &b] {
+        let bound = string_rows(
+            &db.conn,
+            "SELECT json_extract(payload,'$.store_sync_id') FROM record_versions
+             WHERE entity='price_history' AND signature!='' ORDER BY version_id",
+        )
+        .unwrap();
+        assert_eq!(bound, vec![konzum.sync_id.clone(); 2]);
+    }
+}
+
+#[test]
+fn prices_go_to_the_store_added_again_not_to_the_removed_one_of_the_name() {
+    let db = Database::open_in_memory().unwrap();
+    let old = db.add_store("Konzum", "Zagreb", "#DC2626").unwrap();
+    db.archive_store(&old.sync_id).unwrap();
+    let again = db.add_store("Konzum", "Zagreb", "#DC2626").unwrap();
+    assert_ne!(again.sync_id, old.sync_id);
+    db.save_receipt(
+        again.id,
+        &again.name,
+        &[cart_item("3859990002", "Čaj", 90, None)],
+        90,
+    )
+    .unwrap();
+    db.upsert_product(&catalog_input("3859990003", "Sok", 200, "Konzum"))
+        .unwrap();
+    let bound = string_rows(
+        &db.conn,
+        "SELECT store_sync_id FROM price_history ORDER BY id",
+    )
+    .unwrap();
+    assert_eq!(bound, vec![again.sync_id.clone(); 2]);
+    let signed = string_rows(
+        &db.conn,
+        "SELECT json_extract(payload,'$.store_sync_id') FROM record_versions
+         WHERE entity='price_history' AND signature!='' ORDER BY version_id",
+    )
+    .unwrap();
+    assert_eq!(signed, vec![again.sync_id.clone(); 2]);
+}
+
+#[test]
+fn legacy_receipt_whose_store_was_removed_is_imported_with_a_removed_store() {
+    let source = Database::open_in_memory().unwrap();
+    let plodine = source.add_store("Plodine", "Split", "#EF4444").unwrap();
+    source
+        .save_receipt(
+            plodine.id,
+            &plodine.name,
+            &[cart_item("3857770001", "Kava", 340, None)],
+            340,
+        )
+        .unwrap();
+    source.archive_store(&plodine.sync_id).unwrap();
+    let bundle = source.export_sync_bundle().unwrap();
+    assert!(bundle.stores.iter().all(|s| s.name != "Plodine"));
+    assert_eq!(bundle.receipts.len(), 1);
+
+    // This device is not paired with the source, so the receipt can only come here.
+    let fresh = Database::open_in_memory().unwrap();
+    let done = fresh.import_legacy_bundle(&bundle).unwrap();
+    assert_eq!(done.receipts_left_to_exchange, 0);
+    let receipt = fresh.list_receipts().unwrap().remove(0);
+    assert_eq!(receipt.store_name, "Plodine");
+    assert_eq!(receipt.items.len(), 1);
+    assert!(fresh.list_stores().unwrap().is_empty());
+    let store: (String, bool) = fresh
+        .conn
+        .query_row(
+            "SELECT name, archived FROM stores WHERE id=?1",
+            [receipt.store_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(store, ("Plodine".to_owned(), true));
+    fresh.import_sync_bundle(&bundle).unwrap();
+    let all_stores: i64 = fresh
+        .conn
+        .query_row("SELECT COUNT(*) FROM stores", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(all_stores, 1);
+
+    // Of two stores with the name, the active one takes the receipt.
+    let other = Database::open_in_memory().unwrap();
+    let removed = other.add_store("plodine", "", "#000000").unwrap();
+    other.archive_store(&removed.sync_id).unwrap();
+    let active = other.add_store("Plodine", "Split", "#EF4444").unwrap();
+    other.import_sync_bundle(&bundle).unwrap();
+    assert_eq!(other.list_receipts().unwrap()[0].store_id, active.id);
+
+    // With only a removed store of the name, that store takes it and none is added.
+    let only_removed = Database::open_in_memory().unwrap();
+    let gone = only_removed.add_store("PLODINE", "", "#000000").unwrap();
+    only_removed.archive_store(&gone.sync_id).unwrap();
+    only_removed.import_sync_bundle(&bundle).unwrap();
+    assert_eq!(only_removed.list_receipts().unwrap()[0].store_id, gone.id);
+    assert!(only_removed.list_stores().unwrap().is_empty());
+}
+
+#[test]
+fn a_paired_device_leaves_a_receipt_of_a_removed_store_to_the_exchange() {
+    let source = Database::open_in_memory().unwrap();
+    let paired = join_for_test(&source);
+    // Pairing writes the other device into the members under its device key.
+    paired
+        .conn
+        .execute(
+            "INSERT INTO network_members (peer_id, name, role, sas_code, channels, shared_lists, added_at)
+             VALUES (?1, 'Mobitel', ?2, '', ?3, '*', ?4)",
+            params![
+                source.node_id().unwrap(),
+                crate::ledger::PeerRole::OwnDevice.as_str(),
+                crate::ledger::PeerRole::OwnDevice.channels(),
+                Utc::now().to_rfc3339()
+            ],
+        )
+        .unwrap();
+    let plodine = source.add_store("Plodine", "Split", "#EF4444").unwrap();
+    let receipt = source
+        .save_receipt(
+            plodine.id,
+            &plodine.name,
+            &[cart_item("3857770002", "Kava", 340, None)],
+            340,
+        )
+        .unwrap();
+    source.archive_store(&plodine.sync_id).unwrap();
+    let bundle = source.export_sync_bundle().unwrap();
+    assert!(bundle.stores.is_empty());
+
+    let done = paired.import_legacy_bundle(&bundle).unwrap();
+    assert_eq!(done.receipts_left_to_exchange, 1);
+    assert!(paired.list_receipts().unwrap().is_empty());
+    let stores: i64 = paired
+        .conn
+        .query_row("SELECT COUNT(*) FROM stores", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stores, 0);
+
+    // The signed exchange brings the receipt with its own store, both ways cleanly.
+    let reasons = |report: crate::apply::ApplyReport| -> Vec<String> {
+        report.rejected.into_iter().map(|r| r.reason).collect()
+    };
+    assert!(reasons(transfer(&source, &paired)).is_empty());
+    assert!(reasons(transfer(&paired, &source)).is_empty());
+    let shown = paired
+        .list_receipts()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.sync_id == receipt.sync_id)
+        .unwrap();
+    assert_eq!(
+        (shown.store_name.as_str(), shown.items.len()),
+        ("Plodine", 1)
+    );
+    let store: String = paired
+        .conn
+        .query_row(
+            "SELECT sync_id FROM stores WHERE id=?1",
+            [shown.store_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(store, plodine.sync_id);
+}
+
+#[test]
+fn a_list_whose_store_was_removed_can_be_shared_and_unshared() {
+    let db = Database::open_in_memory().unwrap();
+    let store = db.add_store("Mala trgovina", "kvart", "#123456").unwrap();
+    let list = db.create_shopping_list("Vikend", Some(store.id)).unwrap();
+    db.add_planned_item(list.id, None, "Kruh", 1.0, Unit::Kom, 150)
+        .unwrap();
+    let direct = db
+        .create_shared_shopping_list("Zajednički", Some(store.id))
+        .unwrap();
+    db.add_planned_item(direct.id, None, "Mlijeko", 1.0, Unit::L, 109)
+        .unwrap();
+    db.archive_store(&store.sync_id).unwrap();
+
+    let shared = db.share_shopping_list(list.id).unwrap();
+    assert!(shared.shared);
+    assert_eq!(
+        (shared.store_id, shared.store_name.as_deref()),
+        (None, None)
+    );
+    assert_eq!(shared.items.len(), 1);
+
+    // Back to the private list it came from.
+    let private = db.unshare_shopping_list(shared.id).unwrap();
+    assert!(!private.shared);
+    assert_eq!(private.sync_id, list.sync_id);
+    assert_eq!((private.store_id, private.store_name), (None, None));
+    assert_eq!(private.items.len(), 1);
+
+    // A list shared from the start becomes a new private list.
+    let copy = db.unshare_shopping_list(direct.id).unwrap();
+    assert!(!copy.shared);
+    assert_ne!(copy.sync_id, direct.sync_id);
+    assert_eq!((copy.store_id, copy.items.len()), (None, 1));
+}
+
+#[test]
+fn a_receipt_for_a_removed_store_says_so_plainly() {
+    let db = Database::open_in_memory().unwrap();
+    let store = db.add_store("Mala trgovina", "kvart", "#123456").unwrap();
+    db.archive_store(&store.sync_id).unwrap();
+    let before = count(&db);
+    let removed =
+        "Trgovina Mala trgovina više nije među tvojim trgovinama. Odaberi drugu trgovinu kupnje.";
+    let items = [cart_item("3858880001", "Jaja", 250, None)];
+    assert_eq!(
+        db.save_receipt(store.id, " Mala trgovina ", &items, 250)
+            .unwrap_err(),
+        removed
+    );
+    // Without a name, the removed store's own name is said.
+    assert_eq!(db.save_receipt(store.id, "", &[], 0).unwrap_err(), removed);
+    assert_eq!(
+        db.save_receipt(store.id + 100, "", &[], 0).unwrap_err(),
+        "Ta trgovina više nije među tvojim trgovinama. Odaberi drugu trgovinu kupnje."
+    );
+    assert_eq!(count(&db), before);
+    assert!(db.list_receipts().unwrap().is_empty());
+    assert!(db.get_product("3858880001").unwrap().is_none());
 }

@@ -288,6 +288,32 @@ fn list_receipts(state: State<'_, AppState>) -> Result<Vec<ReceiptSummary>, Stri
     db.list_receipts()
 }
 
+/// Removes a saved receipt on every own device.
+#[tauri::command]
+fn archive_receipt(state: State<'_, AppState>, sync_id: String) -> Result<(), String> {
+    let res = {
+        let db = state.db.lock().map_err(|_| "Greska zakljucavanja baze")?;
+        db.archive_receipt(&sync_id)
+    };
+    if res.is_ok() {
+        state.notify_lan_change();
+    }
+    res
+}
+
+/// Removes a store from the stores; its receipts keep its name.
+#[tauri::command]
+fn archive_store(state: State<'_, AppState>, sync_id: String) -> Result<(), String> {
+    let res = {
+        let db = state.db.lock().map_err(|_| "Greska zakljucavanja baze")?;
+        db.archive_store(&sync_id)
+    };
+    if res.is_ok() {
+        state.notify_lan_change();
+    }
+    res
+}
+
 #[tauri::command]
 fn incomplete_receipt_count(state: State<'_, AppState>) -> Result<usize, String> {
     state
@@ -324,17 +350,13 @@ fn export_receipts_xlsx(
     selection: String,
     exported_on: String,
 ) -> Result<String, String> {
-    let mut receipts: Vec<ReceiptSummary> = {
+    let receipts = {
         let db = state.db.lock().map_err(|_| "Greska zakljucavanja baze")?;
-        db.list_receipts()?
-            .into_iter()
-            .filter(|r| receipt_ids.contains(&r.id))
-            .collect()
+        db.receipts_for_export(&receipt_ids)?
     };
     if receipts.is_empty() {
         return Err("Nema racuna za izvoz".into());
     }
-    receipts.sort_by(|a, b| a.created_at.cmp(&b.created_at));
     std::fs::create_dir_all(&state.export_dir)
         .map_err(|e| format!("Greska kreiranja mape za izvoz: {e}"))?;
     let date: String = exported_on.chars().take(20).collect();
@@ -813,11 +835,17 @@ fn emit_lan_status(app: &tauri::AppHandle, state: &AppState) {
 }
 
 async fn spawn_lan_service(
+    app: tauri::AppHandle,
     db: Arc<Mutex<Database>>,
     data_dir: std::path::PathBuf,
 ) -> Result<Arc<list2cart_core::lan_service::LanSyncService>, String> {
+    // Records another device sent in the background reach the screen without a click.
+    let on_data_changed = list2cart_core::lan_service::DataChangedHook::new(move || {
+        let _ = app.emit("data-changed", ());
+    });
     let mut cfg = list2cart_core::lan_service::LanServiceConfig {
         data_dir: Some(data_dir),
+        on_data_changed: Some(on_data_changed),
         ..Default::default()
     };
     match list2cart_core::lan_service::LanSyncService::start(Arc::clone(&db), cfg.clone()).await {
@@ -851,7 +879,8 @@ async fn start_lan_sync(
         .as_ref()
         .is_some_and(|svc| svc.status().running);
     if !already_running {
-        let svc = spawn_lan_service(Arc::clone(&state.db), state.data_dir.clone()).await?;
+        let svc =
+            spawn_lan_service(app.clone(), Arc::clone(&state.db), state.data_dir.clone()).await?;
         let mut guard = state
             .lan
             .lock()
@@ -1008,8 +1037,14 @@ async fn sync_pocketbase(
     let mut applied = 0usize;
     {
         let db = state.db.lock().map_err(|_| "Greska zakljucavanja baze")?;
+        // An existing store comes back as it is and an archived name as None; count
+        // only new ones.
+        let mut known: std::collections::HashSet<String> =
+            db.list_stores()?.into_iter().map(|s| s.sync_id).collect();
         for s in pulled_stores {
-            if db.add_store(&s.name, &s.location, &s.color).is_ok() {
+            if let Ok(Some(store)) = db.add_pulled_store(&s.name, &s.location, &s.color)
+                && known.insert(store.sync_id)
+            {
                 applied += 1;
             }
         }
@@ -1056,7 +1091,7 @@ pub fn run() {
             let lan_db = Arc::clone(&db_arc);
             let lan_data_dir = data_dir;
             tauri::async_runtime::spawn(async move {
-                match spawn_lan_service(lan_db, lan_data_dir).await {
+                match spawn_lan_service(lan_handle.clone(), lan_db, lan_data_dir).await {
                     Ok(svc) => {
                         let state = lan_handle.state::<AppState>();
                         if let Ok(mut guard) = state.lan.lock() {
@@ -1104,6 +1139,7 @@ pub fn run() {
             resolve_identity_conflict,
             list_stores,
             add_store,
+            archive_store,
             list_products,
             get_product,
             upsert_product,
@@ -1112,6 +1148,7 @@ pub fn run() {
             verify_receipt,
             save_receipt,
             list_receipts,
+            archive_receipt,
             incomplete_receipt_count,
             export_receipt_xlsx,
             export_list_xlsx,
