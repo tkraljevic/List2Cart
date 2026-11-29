@@ -1,5 +1,5 @@
 import {test,expect} from "bun:test";
-import {CHAINS,archiveNote,branchName,branchesNear,chainForStoreName,chainLocative,chainName,chainSearchLabel,chainsWithoutStore,fold,homeBranchFor,matchLocalProducts,myStoreRows,rankOffers,renderQuickFind,suggestPicks} from "../src/ui/commerce/quick-find";
+import {CHAINS,archiveNote,branchName,branchesNear,chainForStoreName,chainLocative,chainName,chainSearchLabel,chainsWithoutStore,fold,homeBranchFor,matchLocalProducts,myStoreRows,olderListNote,rankOffers,renderQuickFind,suggestPicks} from "../src/ui/commerce/quick-find";
 
 test("chains from the cijene.dev archive get names, and a button label even without a known locative",()=>{
  expect(chainSearchLabel("tommy")).toBe("U Tommyju");
@@ -133,4 +133,10 @@ test("without internet the suggestions say so, not that the product is missing",
  const html=renderQuickFind(state,{local:[],home,escape});
  expect(html).toContain("Provjeri internet");
  expect(html).not.toContain("nema proizvoda");
+});
+
+test("prices from a list older than today say so, by chain and date",()=>{
+ const r=(chain:string,date:string)=>({chain,branch_label:"",error:null,results:{source:{chain,label:"",url:"",price_date:date},fetched_at:"",total_matches:0,products:[]}});
+ expect(olderListNote([r("kaufland","2026-11-28"),r("konzum","2026-11-29")],"2026-11-29")).toBe(" Današnji cjenik još nije objavljen, pa su cijene iz prethodnog: Kaufland od 28. 11. 2026.");
+ expect(olderListNote([r("konzum","2026-11-29"),r("tommy","2026-11-28")],"2026-11-29")).toBe("");
 });
