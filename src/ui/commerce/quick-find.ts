@@ -211,6 +211,8 @@ export interface QuickFindContext {
   escape: Escape;
   /** False where choosing stores would not help, e.g. a purchase in a shop without a price list. */
   offerSetup?: boolean;
+  /** Today as YYYY-MM-DD; defaults to today in Croatia. */
+  today?: string;
 }
 
 const priceHtml = (o: Offer, escape: Escape) => {
@@ -231,6 +233,21 @@ export function archiveNote(results: readonly BranchSearch[], escape: Escape): s
 function localHtml(ctx: QuickFindContext): string {
   const { escape } = ctx;
   return ctx.local.length ? `<p class="qf-head">Tvoji artikli</p>${ctx.local.map(p => `<div class="qf-row"><span class="item-copy"><span class="item-title">${escape(p.name)}</span><span class="item-sub">${p.last_price_cents ? `zadnje: ${escape(p.last_store_name || "nepoznata trgovina")} ${escape(formatCents(p.last_price_cents))}` : "bez zabilježene cijene"}</span></span><button class="btn btn-outline qf-add" type="button" data-qf-local="${escape(p.barcode)}" aria-label="Dodaj ${escape(p.name)}">+</button></div>`).join("")}` : "";
+}
+
+/** Today in Croatia as YYYY-MM-DD; a price list dated before it is not today's. */
+const zagrebToday = () => new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Zagreb" }).format(new Date());
+
+/**
+ * Names the chains read directly whose prices come from an older list (a branch not
+ * yet published today), so nobody takes yesterday's price for today's.
+ */
+export function olderListNote(results: readonly BranchSearch[], today: string): string {
+  const older = results.filter(r => !isArchiveChain(r.chain) && r.results && r.results.source.price_date < today);
+  if (!older.length) return "";
+  const day = (iso: string) => { const [y, m, d] = iso.split("-"); return d && m && y ? `${Number(d)}. ${Number(m)}. ${y}.` : iso; };
+  // The date already ends the sentence with its own full stop.
+  return ` Današnji cjenik još nije objavljen, pa su cijene iz prethodnog: ${older.map(r => `${chainName(r.chain)} od ${day(r.results!.source.price_date)}`).join(", ")}`;
 }
 
 export function renderQuickFind(state: QuickFindState, ctx: QuickFindContext): string {
@@ -255,7 +272,7 @@ export function renderQuickFind(state: QuickFindState, ctx: QuickFindContext): s
       : failed.length === state.results.length ? `<p class="item-sub" role="status">Cijene se sad ne mogu dohvatiti. Provjeri internet pa upiši naziv ponovno.</p>`
       : `<p class="item-sub">U tvojim poslovnicama nema proizvoda s tim nazivom.</p>`)
       + (failed.length && failed.length < state.results.length ? `<p class="item-sub" role="status">Nije pretraženo: ${escape(failed.join("; "))}</p>` : "")
-      + `<p class="item-sub">Cijene su iz javnih cjenika trgovaca i ne jamče da je proizvod na polici.${archiveNote(state.results, escape)}</p>`;
+      + `<p class="item-sub">Cijene su iz javnih cjenika trgovaca i ne jamče da je proizvod na polici.${archiveNote(state.results, escape)}${escape(olderListNote(state.results, ctx.today ?? zagrebToday()))}</p>`;
   }
   // Prices are looked up by themselves while the user types; without saved branches there is nothing to look in.
   const prices = ctx.home.length

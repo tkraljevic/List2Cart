@@ -188,15 +188,38 @@ fn price_date_at(label: &str) -> Option<(NaiveDate, usize)> {
     }
     None
 }
+/// Chains that put a short counter right before the date, one higher every day
+/// (Spar "_0576_20261128" then "_0577_20261129"; Plodine, Studenac alike).
+const DAILY_COUNTER_CHAINS: [&str; 3] = ["spar", "plodine", "studenac"];
 /// Words of the label before the date, without long numbers (postal codes and daily
-/// file numbers), so the same branch gets the same key in every day's price list.
-fn branch_key(label: &str, date_at: usize) -> String {
-    label[..date_at]
+/// file numbers) and without a chain's daily counter, so the same branch gets the
+/// same key in every day's price list.
+fn branch_key(chain: &str, label: &str, date_at: usize) -> String {
+    let mut tokens: Vec<String> = label[..date_at]
         .split(|c: char| !c.is_alphanumeric())
         .map(normalized)
         .filter(|t| !t.is_empty() && !(t.len() >= 5 && t.bytes().all(|b| b.is_ascii_digit())))
-        .collect::<Vec<_>>()
-        .join("-")
+        .collect();
+    if DAILY_COUNTER_CHAINS.contains(&chain)
+        && tokens
+            .last()
+            .is_some_and(|t| t.bytes().all(|b| b.is_ascii_digit()))
+    {
+        tokens.pop();
+    }
+    tokens.join("-")
+}
+/// A branch key saved before daily counters were dropped, as it reads now.
+fn without_daily_counter(chain: &str, key: &str) -> String {
+    match key.rsplit_once('-') {
+        Some((rest, last))
+            if DAILY_COUNTER_CHAINS.contains(&chain)
+                && last.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            rest.to_owned()
+        }
+        _ => key.to_owned(),
+    }
 }
 fn postal_code(label: &str) -> Option<String> {
     label
@@ -209,10 +232,61 @@ fn postal_code(label: &str) -> Option<String> {
         })
         .map(str::to_owned)
 }
+/// Hosts that serve a chain's price lists besides its own site. Konzum moved its files
+/// to a CloudFront host at the end of November 2026; every other host stays refused.
+fn price_list_host(chain: &str, host: Option<&str>, site: Option<&str>) -> bool {
+    host.is_some()
+        && (host == site
+            || matches!(
+                (chain, host),
+                ("konzum", Some("d2depcln7eup0h.cloudfront.net"))
+            ))
+}
+/// How far behind the chain's newest price list a branch's own may be and still be
+/// offered: a branch with nothing newer has most likely closed or been renamed.
+const STALE_BRANCH_DAYS: u64 = 3;
+/// The newest price list of each branch, up to today. Chains publish branch by branch
+/// (Kaufland once had a single list for a day while the rest still had the day
+/// before), so one newest date for the whole chain would hide every branch not yet
+/// published that day.
+fn newest_per_branch(sources: Vec<PriceSource>, today: &str) -> Vec<PriceSource> {
+    let mut newest: BTreeMap<String, PriceSource> = BTreeMap::new();
+    for source in sources
+        .into_iter()
+        .filter(|s| s.price_date.as_str() <= today)
+    {
+        let key = if source.branch_key.is_empty() {
+            source.url.clone()
+        } else {
+            source.branch_key.clone()
+        };
+        let newer = newest.get(&key).is_none_or(|kept| {
+            (source.price_date.as_str(), source.label.as_str())
+                > (kept.price_date.as_str(), kept.label.as_str())
+        });
+        if newer {
+            newest.insert(key, source);
+        }
+    }
+    let Some(latest) = newest.values().map(|s| s.price_date.clone()).max() else {
+        return Vec::new();
+    };
+    let cutoff = NaiveDate::parse_from_str(&latest, "%Y-%m-%d")
+        .ok()
+        .and_then(|d| d.checked_sub_days(chrono::Days::new(STALE_BRANCH_DAYS)))
+        .map(|d| d.to_string())
+        .unwrap_or_default();
+    let mut result: Vec<_> = newest
+        .into_values()
+        .filter(|s| s.price_date >= cutoff)
+        .collect();
+    result.sort_by(|a, b| a.label.cmp(&b.label));
+    result
+}
 fn source(chain: &str, base: &str, href: &str, label: &str) -> Option<PriceSource> {
     let url = Url::parse(base).ok()?.join(href).ok()?;
     let host = Url::parse(base).ok()?;
-    if url.scheme() != "https" || url.host_str() != host.host_str() {
+    if url.scheme() != "https" || !price_list_host(chain, url.host_str(), host.host_str()) {
         return None;
     }
     let decoded = url
@@ -223,7 +297,7 @@ fn source(chain: &str, base: &str, href: &str, label: &str) -> Option<PriceSourc
     let (date, date_at) = price_date_at(&label)?;
     Some(PriceSource {
         chain: chain.into(),
-        branch_key: branch_key(&label, date_at),
+        branch_key: branch_key(chain, &label, date_at),
         postal_code: postal_code(&label[..date_at]),
         label: label.replace('_', " "),
         url: url.to_string(),
@@ -272,13 +346,39 @@ fn latest_zip(base: &str, html: &str) -> Option<String> {
 impl RetailSearch {
     pub async fn list_sources(&self, chain: &str) -> Result<Vec<PriceSource>, String> {
         let client = client()?;
-        let mut sources = match chain {
+        let sources = match chain {
             "spar" => {
-                let date = Utc::now().format("%Y%m%d");
-                let url = format!("https://www.spar.hr/datoteke_cjenici/Cjenik{date}.json");
+                // Spar names each day's index by its date; early in the morning today's may
+                // not be out yet, and yesterday's lists still hold until it is.
+                let today = Utc::now().date_naive();
+                let mut found = None;
+                let mut failure = String::new();
+                for day in [Some(today), today.checked_sub_days(chrono::Days::new(1))]
+                    .into_iter()
+                    .flatten()
+                {
+                    let url = format!(
+                        "https://www.spar.hr/datoteke_cjenici/Cjenik{}.json",
+                        day.format("%Y%m%d")
+                    );
+                    match download(&client, &url, 2_000_000).await {
+                        Ok(bytes) => {
+                            found = Some(bytes);
+                            break;
+                        }
+                        // Not published yet: yesterday's index. Any other failure is told as it is.
+                        Err(error) if error.contains("404") || error.contains("403") => {
+                            failure = format!(
+                                "{failure}{}{error}",
+                                if failure.is_empty() { "" } else { "; " }
+                            );
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                let bytes = found.ok_or(failure)?;
                 let data: serde_json::Value =
-                    serde_json::from_slice(&download(&client, &url, 2_000_000).await?)
-                        .map_err(|e| e.to_string())?;
+                    serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
                 data["files"]
                     .as_array()
                     .ok_or("Promijenjen format SPAR indeksa")?
@@ -353,16 +453,10 @@ impl RetailSearch {
             other => self.archive_sources(&client, other).await?,
         };
         let today = Utc::now().date_naive().to_string();
-        sources.retain(|s| s.price_date <= today);
-        let latest = sources
-            .iter()
-            .map(|s| s.price_date.clone())
-            .max()
-            .ok_or("Trgovina trenutačno nema citljivih cjenika")?;
-        sources.retain(|s| s.price_date == latest);
-        let unique: BTreeMap<_, _> = sources.into_iter().map(|s| (s.url.clone(), s)).collect();
-        let mut result: Vec<_> = unique.into_values().collect();
-        result.sort_by(|a, b| a.label.cmp(&b.label));
+        let result = newest_per_branch(sources, &today);
+        if result.is_empty() {
+            return Err("Trgovina trenutačno nema čitljivih cjenika".into());
+        }
         {
             let mut registry = self.sources.lock().map_err(|_| "Greska registra cjenika")?;
             registry.retain(|_, s| s.chain != chain);
@@ -429,7 +523,7 @@ impl RetailSearch {
             ));
             sources.push(PriceSource {
                 chain: chain.into(),
-                branch_key: branch_key(&file, date_at),
+                branch_key: branch_key(chain, &file, date_at),
                 postal_code: postal_code(&file[..date_at]),
                 label: file.replace('_', " "),
                 url,
@@ -563,11 +657,13 @@ impl RetailSearch {
         futures_util::future::join_all(branches.iter().map(|branch| async move {
             let outcome = async {
                 let sources = self.sources_cached(&branch.chain).await?;
+                // A key saved with yesterday's counter still finds its branch.
+                let saved = without_daily_counter(&branch.chain, &branch.branch_key);
                 let source = sources
                     .iter()
-                    .filter(|s| s.branch_key == branch.branch_key)
-                    .max_by(|a, b| a.label.cmp(&b.label))
-                    .ok_or("Za ovu poslovnicu nema današnjeg cjenika")?;
+                    .filter(|s| s.branch_key == branch.branch_key || s.branch_key == saved)
+                    .max_by(|a, b| (&a.price_date, &a.label).cmp(&(&b.price_date, &b.label)))
+                    .ok_or("Za ovu poslovnicu trgovac trenutačno nema cjenika")?;
                 self.search(&source.url, query).await
             }
             .await;
@@ -1295,52 +1391,190 @@ mod tests {
             latest_zip("https://www.plodine.hr/info-o-cijenama", html).as_deref(),
             Some("https://www.plodine.hr/cjenici/cjenici_18_11_2026_07_00_01.zip")
         );
-        let key = |label: &str| {
+        let key = |chain: &str, label: &str| {
             let (date, at) = price_date_at(label).unwrap();
             (
                 date.to_string(),
-                branch_key(label, at),
+                branch_key(chain, label, at),
                 postal_code(&label[..at]),
             )
         };
-        let plodine = key("HIPERMARKET_MIJE_HALEUSA_1_10000_ZAGREB_055_553_18112026040401.csv");
+        let plodine = key(
+            "plodine",
+            "HIPERMARKET_MIJE_HALEUSA_1_10000_ZAGREB_055_553_18112026040401.csv",
+        );
         assert_eq!(plodine.0, "2026-11-18");
         assert_eq!(plodine.2.as_deref(), Some("10000"));
         let eurospin = key(
+            "eurospin",
             "diskontna_prodavaonica-310002-I_Štefanovecki_zavoj_12-Zagreb-10000-310002191126-19.11.2026-7.30.csv",
         );
         assert_eq!(eurospin.0, "2026-11-19");
         assert_eq!(eurospin.2.as_deref(), Some("10000"));
         assert!(eurospin.1.contains("zagreb"));
-        let studenac =
-            key("Prodavaonica-Velebitska_72_SPLIT-T003-554-2026-11-19-07-00-25-567688.xml");
+        let studenac = key(
+            "studenac",
+            "Prodavaonica-Velebitska_72_SPLIT-T003-554-2026-11-19-07-00-25-567688.xml",
+        );
         assert_eq!(studenac.0, "2026-11-19");
-        assert_eq!(studenac.1, "prodavaonica-velebitska-72-split-t003-554");
+        assert_eq!(studenac.1, "prodavaonica-velebitska-72-split-t003");
+    }
+
+    /// Reads the retailers' live indexes; run by hand with `cargo test -- --ignored live_`
+    /// when a chain seems to have lost its branches.
+    #[tokio::test]
+    #[ignore = "reads the retailers' websites"]
+    async fn live_direct_chains_list_their_branches() {
+        let search = RetailSearch::default();
+        for chain in CHAINS {
+            match search.list_sources(chain).await {
+                Ok(found) => {
+                    let osijek = found
+                        .iter()
+                        .filter(|s| {
+                            s.postal_code.as_deref() == Some("31000")
+                                || s.label.to_lowercase().contains("osijek")
+                        })
+                        .count();
+                    let newest = found
+                        .iter()
+                        .map(|s| s.price_date.as_str())
+                        .max()
+                        .unwrap_or("-");
+                    let oldest = found
+                        .iter()
+                        .map(|s| s.price_date.as_str())
+                        .min()
+                        .unwrap_or("-");
+                    println!(
+                        "{chain}: {} poslovnica, Osijek {osijek}, cjenici {oldest} do {newest}",
+                        found.len()
+                    );
+                }
+                Err(error) => panic!("{chain}: {error}"),
+            }
+        }
+        // A branch's own file is read from wherever its index pointed (Konzum: its CDN).
+        let konzum = search.list_sources("konzum").await.unwrap_or_default();
+        if let Some(osijek) = konzum
+            .iter()
+            .find(|s| s.postal_code.as_deref() == Some("31000"))
+        {
+            match search.search(&osijek.url, "mlijeko").await {
+                Ok(found) => println!("konzum Osijek, mlijeko: {} pogodaka", found.total_matches),
+                Err(error) => println!("konzum Osijek, mlijeko: GREŠKA {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn konzum_lists_on_its_cdn_are_read_and_other_hosts_are_not() {
+        let html = r#"<a href="https://d2depcln7eup0h.cloudfront.net/20261129-SUPER,OPATIJSKA%2026F%2031000%20OSIJEK,0908,115209,29.11.2026,%2005-23.CSV">SUPER,OPATIJSKA 26F 31000 OSIJEK,0908,115209,29.11.2026, 05-23.CSV</a>
+            <a href="https://example.com/20261129-SUPER,ILICA%201%2010000%20ZAGREB,0001,1,29.11.2026,%2005-23.CSV">SUPER,ILICA 1 10000 ZAGREB,0001,1,29.11.2026, 05-23.CSV</a>"#;
+        let found = html_sources("konzum", "https://www.konzum.hr", html);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].postal_code.as_deref(), Some("31000"));
+        assert_eq!(found[0].branch_key, "super-opatijska-26f-osijek-0908");
+        assert_eq!(found[0].price_date, "2026-11-29");
+        // The CDN is Konzum's only; another chain's page cannot point there.
+        assert!(html_sources("lidl", "https://www.lidl.hr", html).is_empty());
+    }
+
+    #[test]
+    fn each_branch_keeps_its_own_newest_list_and_stale_ones_drop() {
+        let list = |key: &str, date: &str| PriceSource {
+            chain: "kaufland".into(),
+            label: format!("{key} {date}"),
+            url: format!("https://www.kaufland.hr/{key}/{date}.csv"),
+            price_date: date.into(),
+            branch_key: key.into(),
+            postal_code: None,
+        };
+        let sources = vec![
+            list("sesvete", "2026-11-28"),
+            list("sesvete", "2026-11-29"),
+            list("osijek", "2026-11-28"),
+            list("osijek", "2026-11-30"),
+            list("closed", "2026-11-19"),
+            list("sunday", "2026-11-26"),
+            list("old-format", "2026-11-25"),
+        ];
+        let kept = newest_per_branch(sources, "2026-11-29");
+        let mut seen: Vec<_> = kept
+            .iter()
+            .map(|s| (s.branch_key.as_str(), s.price_date.as_str()))
+            .collect();
+        seen.sort();
+        // Tomorrow's list is not today's price. Three days back still counts (a Sunday
+        // and a holiday); a renamed or closed branch silent for longer is gone.
+        assert_eq!(
+            seen,
+            vec![
+                ("osijek", "2026-11-28"),
+                ("sesvete", "2026-11-29"),
+                ("sunday", "2026-11-26")
+            ]
+        );
+        assert!(newest_per_branch(vec![list("osijek", "2026-12-01")], "2026-11-29").is_empty());
     }
 
     #[test]
     fn branch_key_survives_a_new_day_and_postal_code_is_found() {
-        let key = |label: &str| {
+        let key = |chain: &str, label: &str| {
             let (_, at) = price_date_at(label).unwrap();
-            (branch_key(label, at), postal_code(&label[..at]))
+            (branch_key(chain, label, at), postal_code(&label[..at]))
         };
-        let konzum_today =
-            key("SUPER,ŽITNA 1A 10310 IVANIĆ GRAD,0204,108657,19.11.2026, 05-23.CSV");
-        let konzum_tomorrow =
-            key("SUPER,ŽITNA 1A 10310 IVANIĆ GRAD,0204,108912,20.11.2026, 05-11.CSV");
+        let konzum_today = key(
+            "konzum",
+            "SUPER,ŽITNA 1A 10310 IVANIĆ GRAD,0204,108657,19.11.2026, 05-23.CSV",
+        );
+        let konzum_tomorrow = key(
+            "konzum",
+            "SUPER,ŽITNA 1A 10310 IVANIĆ GRAD,0204,108912,20.11.2026, 05-11.CSV",
+        );
         assert_eq!(konzum_today, konzum_tomorrow);
         assert_eq!(konzum_today.0, "super-zitna-1a-ivanic-grad-0204");
         assert_eq!(konzum_today.1.as_deref(), Some("10310"));
         let lidl = key(
+            "lidl",
             "Supermarket 104_Ulica Dr. Franje Tuđmana_30_10450_Jastrebarsko_1_19.11.2026_7.15h.csv",
         );
         assert_eq!(lidl.1.as_deref(), Some("10450"));
         assert!(lidl.0.ends_with("jastrebarsko-1"));
         let spar = key(
+            "spar",
             "hipermarket_zadar_bleiburskih_zrtava_18_8701_interspar_8701_zd_bleib._0567_20261119_0330.csv",
         );
         assert_eq!(spar.1, None);
         assert!(spar.0.starts_with("hipermarket-zadar"));
+        // A daily counter before the date: the same branch on two days has one key.
+        for (chain, day1, day2) in [
+            (
+                "spar",
+                "hipermarket_zadar_bleiburskih_zrtava_18_8701_interspar_8701_zd_bleib._0576_20261128_0330.csv",
+                "hipermarket_zadar_bleiburskih_zrtava_18_8701_interspar_8701_zd_bleib._0577_20261129_0330.csv",
+            ),
+            (
+                "plodine",
+                "SUPERMARKET_VUKOVARSKA_1_31000_OSIJEK_064_562_28112026040401.csv",
+                "SUPERMARKET_VUKOVARSKA_1_31000_OSIJEK_064_563_29112026040401.csv",
+            ),
+            (
+                "studenac",
+                "Prodavaonica-Ulica_1_OSIJEK-T1532-563-2026-11-28-07-00-25-567688.xml",
+                "Prodavaonica-Ulica_1_OSIJEK-T1532-564-2026-11-29-07-00-25-567689.xml",
+            ),
+        ] {
+            assert_eq!(key(chain, day1).0, key(chain, day2).0, "{chain}");
+            // A key saved with yesterday's counter still finds today's list.
+            let old = format!("{}-562", key(chain, day1).0);
+            assert_eq!(without_daily_counter(chain, &old), key(chain, day2).0);
+        }
+        // Other chains keep their numbers (a Kaufland store number is not a counter).
+        assert_eq!(
+            without_daily_counter("kaufland", "hipermarket-osijek-3130"),
+            "hipermarket-osijek-3130"
+        );
     }
 
     #[test]
