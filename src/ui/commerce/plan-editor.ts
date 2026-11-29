@@ -30,6 +30,6 @@ export function renderPlanEditor(item: PlannedItem, stores: readonly string[], e
       <label class="field">Cijena po komadu / kg / L (€)<input id="plan-edit-price" inputmode="decimal" value="${escape((item.estimated_price_cents / 100).toFixed(2).replace(".", ","))}" required></label>
       <label class="field">Trgovina<select id="plan-edit-store"><option value="">${NO_STORE_LABEL}</option>${storeOptions}</select></label>
       <p id="plan-edit-error" class="error-inline" role="status"></p>
-      <div class="dialog-actions"><button class="btn btn-outline" type="button" data-cancel-plan-edit>Odustani</button><button class="btn btn-primary" type="submit">Spremi</button></div>
+      <div class="dialog-actions"><button class="text-button btn-danger-ghost" type="button" data-remove-plan="${escape(item.sync_id)}">Ukloni s popisa</button><button class="btn btn-outline" type="button" data-cancel-plan-edit>Odustani</button><button class="btn btn-primary" type="submit">Spremi</button></div>
     </form></section></div>`;
 }

@@ -5,13 +5,14 @@ import type { AppTab } from "./contracts";
 const navigation = [
   { id: "planer", label: "Popisi" },
   { id: "kosarica", label: "Kupnja" },
+  { id: "trgovine", label: "Trgovine" },
   { id: "racuni", label: "Računi" },
   { id: "katalog", label: "Proizvodi" },
   { id: "sync", label: "Obitelj" },
 ] as const;
 
 export function renderNavigation(tab: AppTab): string {
-  const active = ["cijene", "trgovine"].includes(tab) ? "katalog"
+  const active = tab === "cijene" ? "katalog"
     : ["napredno", "about"].includes(tab) ? "sync" : tab;
   const buttons = navigation.map(({id, label}) => `<button class="nav-btn ${active === id ? "active" : ""}" data-tab="${id}" ${active === id ? 'aria-current="page"' : ""}>${icon(id)}<span>${label}</span></button>`).join("");
   return `<aside class="sidebar no-print">
@@ -23,8 +24,8 @@ export function renderNavigation(tab: AppTab): string {
 }
 
 export function renderProductTabs(tab: AppTab): string {
-  if (!["katalog", "cijene", "trgovine"].includes(tab)) return "";
+  if (!["katalog", "cijene"].includes(tab)) return "";
   return `<nav class="product-tabs no-print" aria-label="Proizvodi">${([
-    ["katalog", "Katalog"], ["cijene", "Cijene"], ["trgovine", "Trgovine"],
+    ["katalog", "Katalog"], ["cijene", "Cijene"],
   ] as const).map(([id, label]) => `<button class="btn ${tab === id ? "btn-primary" : "btn-subtle"}" data-goto="${id}" ${tab === id ? 'aria-current="page"' : ""}>${label}</button>`).join("")}</nav>`;
 }
