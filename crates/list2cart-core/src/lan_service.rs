@@ -53,6 +53,32 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// Told when an exchange wrote at least one record it received, so the screen can read
+/// the data again. It runs on the sync task and should return quickly.
+#[derive(Clone)]
+pub struct DataChangedHook(Arc<dyn Fn() + Send + Sync>);
+
+impl DataChangedHook {
+    pub fn new(hook: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(hook))
+    }
+}
+
+impl std::fmt::Debug for DataChangedHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DataChangedHook")
+    }
+}
+
+/// Calls the hook when an exchange applied at least one received record.
+fn report_applied(hook: Option<&DataChangedHook>, applied: usize) {
+    if applied > 0
+        && let Some(hook) = hook
+    {
+        (hook.0)();
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LanServiceConfig {
     pub protocol: String,
@@ -72,6 +98,9 @@ pub struct LanServiceConfig {
     pub max_concurrent_conversations: usize,
     pub data_dir: Option<PathBuf>,
     pub session: SessionConfig,
+    /// Called after a background round, an incoming exchange or a manual exchange
+    /// with one peer applied at least one received record.
+    pub on_data_changed: Option<DataChangedHook>,
 }
 
 impl Default for LanServiceConfig {
@@ -94,6 +123,7 @@ impl Default for LanServiceConfig {
             max_concurrent_conversations: DEFAULT_MAX_CONCURRENT_CONVERSATIONS,
             data_dir: None,
             session: SessionConfig::default(),
+            on_data_changed: None,
         }
     }
 }
@@ -203,6 +233,7 @@ impl LanSyncService {
             let active_for_accept = active_peers.clone();
             let state_for_accept = Arc::clone(&state);
             let session_cfg = cfg.session.clone();
+            let hook_for_accept = cfg.on_data_changed.clone();
             let cancel_accept = cancel.clone();
             let max_conc = cfg
                 .max_concurrent_handshakes
@@ -217,6 +248,7 @@ impl LanSyncService {
                         let active_for_accept = active_for_accept.clone();
                         let state_for_accept = Arc::clone(&state_for_accept);
                         let session_cfg = session_cfg.clone();
+                        let hook = hook_for_accept.clone();
                         async move {
                             handle_incoming_exchange(
                                 stream,
@@ -225,6 +257,7 @@ impl LanSyncService {
                                 active_for_accept,
                                 state_for_accept,
                                 session_cfg,
+                                hook,
                             )
                             .await;
                         }
@@ -383,7 +416,7 @@ impl LanSyncService {
         let Some(_flight) = self.active_peers.try_acquire(key_bytes) else {
             return Err("Razgovor s ovim partnerom je vec u tijeku".to_owned());
         };
-        dial_peer_and_record(
+        let outcome = dial_peer_and_record(
             &self.db_mutex,
             &self.cfg,
             &self.state,
@@ -392,7 +425,12 @@ impl LanSyncService {
             addr,
             "manual",
         )
-        .await
+        .await?;
+        report_applied(
+            self.cfg.on_data_changed.as_ref(),
+            outcome.total_applied_versions,
+        );
+        Ok(outcome)
     }
 
     #[must_use]
@@ -456,6 +494,7 @@ async fn handle_incoming_exchange(
     active_peers: ActivePeers,
     state: Arc<Mutex<SharedState>>,
     config: SessionConfig,
+    on_data_changed: Option<DataChangedHook>,
 ) {
     let (sk, creds) = {
         let Ok(db) = db_mutex.lock() else {
@@ -510,8 +549,13 @@ async fn handle_incoming_exchange(
     .await;
 
     record_peer_result(&state, &peer_b64, remote_addr, "incoming", result.as_ref());
+    if let Ok(outcome) = &result {
+        report_applied(on_data_changed.as_ref(), outcome.total_applied_versions);
+    }
 }
 
+/// One round across the known peers; returns how many it exchanged with. The hook
+/// hears of the round once, when it applied something.
 async fn run_discovery_and_sync_pass(
     db_mutex: &Arc<Mutex<Database>>,
     cfg: &LanServiceConfig,
@@ -573,6 +617,7 @@ async fn run_discovery_and_sync_pass(
         .unwrap_or_default();
 
     let mut synced = 0usize;
+    let mut applied = 0usize;
     for peer_id in wanted_ids {
         let (addr, path_label) = if let Some(addr) = discovered.get(&peer_id).copied() {
             (addr, "lan")
@@ -590,17 +635,18 @@ async fn run_discovery_and_sync_pass(
             continue;
         };
 
-        if dial_peer_and_record(db_mutex, cfg, state, &peer_id, key_bytes, addr, path_label)
-            .await
-            .is_ok()
+        if let Ok(outcome) =
+            dial_peer_and_record(db_mutex, cfg, state, &peer_id, key_bytes, addr, path_label).await
         {
             synced += 1;
+            applied += outcome.total_applied_versions;
         }
     }
 
     if let Ok(mut st) = state.lock() {
         st.last_round_at = Some(Utc::now().to_rfc3339());
     }
+    report_applied(cfg.on_data_changed.as_ref(), applied);
     Ok(synced)
 }
 
@@ -678,6 +724,7 @@ mod tests {
     use crate::ledger::PeerRole;
     use crate::pairing_session::PairingController;
     use ed25519_dalek::SigningKey;
+    use std::sync::atomic::AtomicUsize;
     use syncnet::identity::generate_signing_key;
     use syncnet::tls::accept_exchange_on;
     use syncnet::transport::discovery::announce_on;
@@ -819,6 +866,133 @@ mod tests {
         assert_eq!(status_a.peers.len(), 1);
         assert_eq!(status_a.peers[0].last_path.as_deref(), Some("lan"));
         assert!(status_a.peers[0].last_error.is_none());
+
+        svc_a.shutdown().await;
+        svc_b.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    fn counting_hook(calls: &Arc<AtomicUsize>) -> DataChangedHook {
+        let calls = Arc::clone(calls);
+        DataChangedHook::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+        })
+    }
+
+    async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{what}");
+    }
+
+    fn has_store(db: &Mutex<Database>, name: &str) -> bool {
+        db.lock()
+            .unwrap()
+            .list_stores()
+            .unwrap()
+            .iter()
+            .any(|s| s.name == name)
+    }
+
+    #[test]
+    fn data_changed_hook_hears_only_of_exchanges_that_applied_something() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hook = counting_hook(&calls);
+        report_applied(Some(&hook), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        report_applied(Some(&hook), 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        report_applied(None, 3);
+        let cfg = LanServiceConfig {
+            on_data_changed: Some(hook),
+            ..Default::default()
+        };
+        assert!(format!("{cfg:?}").contains("DataChangedHook"));
+        assert!(LanServiceConfig::default().on_data_changed.is_none());
+    }
+
+    #[tokio::test]
+    async fn background_exchange_tells_each_side_when_it_applied_records() {
+        let (dir_a, path_a) = temp_db_path("hook-a");
+        let (dir_b, path_b) = temp_db_path("hook-b");
+        let db_a = Arc::new(Mutex::new(Database::open(&path_a).unwrap()));
+        let db_b = Arc::new(Mutex::new(Database::open(&path_b).unwrap()));
+        pair_two_databases(Arc::clone(&db_a), Arc::clone(&db_b), PeerRole::OwnDevice).await;
+        let b_pub = db_b.lock().unwrap().sync_identity().device_public_key;
+
+        let calls_a = Arc::new(AtomicUsize::new(0));
+        let calls_b = Arc::new(AtomicUsize::new(0));
+        let svc_b = LanSyncService::start(
+            Arc::clone(&db_b),
+            LanServiceConfig {
+                device_name: "PC B".to_owned(),
+                exchange_bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                discovery_bind_addr: None,
+                periodic_interval: Duration::from_secs(300),
+                on_data_changed: Some(counting_hook(&calls_b)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let svc_a = LanSyncService::start(
+            Arc::clone(&db_a),
+            LanServiceConfig {
+                device_name: "MacBook A".to_owned(),
+                exchange_bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                discovery_bind_addr: None,
+                periodic_interval: Duration::from_secs(300),
+                debounce: Duration::from_millis(40),
+                on_data_changed: Some(counting_hook(&calls_a)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        svc_a.set_manual_peer_addr(&b_pub, Some(svc_b.exchange_addr()));
+
+        // A's change reaches B through an incoming exchange.
+        db_a.lock()
+            .unwrap()
+            .add_store("Trgovina A", "Split", "#1768D1")
+            .unwrap();
+        svc_a.notify_local_change();
+        wait_for("B nije javio primljenu trgovinu", || {
+            calls_b.load(Ordering::SeqCst) >= 1 && has_store(&db_b, "Trgovina A")
+        })
+        .await;
+
+        // B's change reaches A in A's background round.
+        let a_before = calls_a.load(Ordering::SeqCst);
+        db_b.lock()
+            .unwrap()
+            .add_store("Trgovina B", "Zadar", "#16A34A")
+            .unwrap();
+        svc_a.notify_local_change();
+        wait_for("A nije javio primljenu trgovinu", || {
+            calls_a.load(Ordering::SeqCst) > a_before && has_store(&db_a, "Trgovina B")
+        })
+        .await;
+
+        // A round that brings nothing new tells nobody.
+        let (a_now, b_now) = (
+            calls_a.load(Ordering::SeqCst),
+            calls_b.load(Ordering::SeqCst),
+        );
+        let round = svc_a.status().last_round_at;
+        svc_a.notify_local_change();
+        wait_for("A nije zavrsio novu rundu", || {
+            svc_a.status().last_round_at != round
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(calls_a.load(Ordering::SeqCst), a_now);
+        assert_eq!(calls_b.load(Ordering::SeqCst), b_now);
 
         svc_a.shutdown().await;
         svc_b.shutdown().await;

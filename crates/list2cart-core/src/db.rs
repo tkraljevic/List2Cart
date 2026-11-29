@@ -33,37 +33,78 @@ pub struct Database {
     identity: local::LocalIdentity,
 }
 
+/// What a legacy (v1) package brought in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LegacyImport {
+    pub stores: usize,
+    pub products: usize,
+    pub lists: usize,
+    /// Receipts of a paired own device whose store is neither in the package nor here.
+    /// They are not imported: the signed exchange brings them with their own store.
+    pub receipts_left_to_exchange: usize,
+}
+
+/// The local store a legacy bundle record points at: the bundled store by its sync ID,
+/// otherwise a local store with the name. Of several stores with the name an active
+/// one comes first, then the oldest; a removed store still counts.
 fn resolve_legacy_store(
     conn: &Connection,
     bundle: &SyncBundle,
     source_id: Option<i64>,
     name: Option<&str>,
 ) -> Result<Option<i64>, String> {
-    if let Some(store) = source_id.and_then(|id| bundle.stores.iter().find(|s| s.id == id)) {
-        return conn
+    let bundled = source_id.and_then(|id| bundle.stores.iter().find(|s| s.id == id));
+    if let Some(store) = bundled.filter(|s| !s.sync_id.trim().is_empty())
+        && let Some(id) = conn
             .query_row(
                 "SELECT id FROM stores WHERE sync_id=?1",
-                [&store.sync_id],
+                [store.sync_id.trim()],
                 |r| r.get(0),
             )
             .optional()
-            .map_err(|e| e.to_string());
+            .map_err(|e| e.to_string())?
+    {
+        return Ok(Some(id));
     }
-    let Some(name) = name else {
+    // An empty name on the receipt falls back to the bundled store's name.
+    let Some(wanted) = name
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .or(bundled.map(|s| s.name.trim()))
+        .map(str::to_lowercase)
+        .filter(|n| !n.is_empty())
+    else {
         return Ok(None);
     };
+    // Rust lowercases what SQLite's LOWER leaves (č, Đ).
     let mut stmt = conn
-        .prepare("SELECT id FROM stores WHERE LOWER(name)=LOWER(?1) ORDER BY sync_id")
+        .prepare("SELECT id, name FROM stores ORDER BY archived, id")
         .map_err(|e| e.to_string())?;
-    let ids = stmt
-        .query_map([name.trim()], |r| r.get::<_, i64>(0))
+    let stores = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
-    if ids.len() > 1 {
-        return Err("Legacy paket nema jednoznacnu referencu trgovine".into());
-    }
-    Ok(ids.first().copied())
+    Ok(stores
+        .into_iter()
+        .find(|(_, n)| n.trim().to_lowercase() == wanted)
+        .map(|(id, _)| id))
+}
+
+/// A store for a legacy receipt whose store is neither in the bundle nor here (it was
+/// removed on the other device), when that device is not paired: it is added as
+/// removed, so the receipt keeps its store name and the list of stores stays as it was.
+fn insert_removed_store(conn: &Connection, name: &str) -> Result<i64, String> {
+    let name = Some(name.trim())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("Nepoznata trgovina");
+    conn.execute(
+        "INSERT INTO stores (sync_id, name, location, color, updated_at, archived)
+         VALUES (?1, ?2, '', '#1768D1', ?3, 1)",
+        params![Uuid::new_v4().to_string(), name, Utc::now().to_rfc3339()],
+    )
+    .map_err(|e| format!("Greška uvoza trgovine računa: {e}"))?;
+    Ok(conn.last_insert_rowid())
 }
 
 impl Database {
@@ -263,12 +304,19 @@ impl Database {
         Ok(Some(compacted))
     }
 
-    fn seed_default_stores(&self) -> Result<(), String> {
-        self.local_seed_stores()
-    }
-
     pub fn add_store(&self, name: &str, location: &str, color: &str) -> Result<Store, String> {
         self.local_add_store(name, location, color)
+    }
+
+    /// Like `add_store`, for a store pulled from PocketBase: the server keeps stores this
+    /// device archived, so their names are not brought back (None).
+    pub fn add_pulled_store(
+        &self,
+        name: &str,
+        location: &str,
+        color: &str,
+    ) -> Result<Option<Store>, String> {
+        self.local_add_pulled_store(name, location, color)
     }
 
     pub fn list_stores(&self) -> Result<Vec<Store>, String> {
@@ -277,7 +325,8 @@ impl Database {
             .prepare(
                 "
                 SELECT s.id, s.sync_id, s.name, s.location, s.color, s.updated_at,
-                       (SELECT COUNT(DISTINCT ph.barcode) FROM price_history ph WHERE ph.store_name = s.name) as item_count
+                       (SELECT COUNT(DISTINCT ph.barcode) FROM price_history ph
+                         WHERE ph.store_name = s.name AND ph.archived = 0) as item_count
                 FROM stores s
                   WHERE s.archived = 0
                 ORDER BY s.id ASC
@@ -323,23 +372,16 @@ impl Database {
         }
     }
 
+    /// The active product with this barcode. When two devices brought the same barcode
+    /// as two records (an identity conflict), the newest one is read; scanning goes on
+    /// and the conflict stays in `identity_conflicts` until it is merged.
     pub fn get_product(&self, barcode: &str) -> Result<Option<Product>, String> {
-        let matches: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM products WHERE barcode=?1 AND archived=0",
-                [barcode.trim()],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if matches > 1 {
-            return Err("Vise artikala ima isti barkod; odaberite stabilni identitet".into());
-        }
         let mut stmt = self
             .conn
             .prepare(
                 "SELECT barcode, sync_id, name, category, default_unit, last_price_cents, last_store_name, image_data_url, image_hash, updated_at
-                 FROM products WHERE barcode = ?1 AND archived = 0",
+                 FROM products WHERE barcode = ?1 AND archived = 0
+                 ORDER BY updated_at DESC, sync_id DESC LIMIT 1",
             )
             .map_err(|e| format!("Greska upita artikla: {e}"))?;
 
@@ -416,18 +458,9 @@ impl Database {
         Ok(products)
     }
 
+    /// The latest price per store for this barcode. Prices of every active record with
+    /// the barcode count, so an unmerged identity conflict still shows them all.
     pub fn get_product_store_prices(&self, barcode: &str) -> Result<Vec<StorePrice>, String> {
-        let matches: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM products WHERE barcode=?1 AND archived=0",
-                [barcode.trim()],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if matches > 1 {
-            return Err("Povijest cijena zahtijeva jednoznacan identitet artikla".into());
-        }
         let mut stmt = self
             .conn
             .prepare(
@@ -530,6 +563,34 @@ impl Database {
             }
         }
         Ok(count)
+    }
+
+    /// The receipts with these IDs that `list_receipts` shows, oldest first: archived and
+    /// incomplete receipts never reach an export.
+    pub fn receipts_for_export(&self, receipt_ids: &[i64]) -> Result<Vec<ReceiptSummary>, String> {
+        let mut receipts: Vec<ReceiptSummary> = self
+            .list_receipts()?
+            .into_iter()
+            .filter(|r| receipt_ids.contains(&r.id))
+            .collect();
+        receipts.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        Ok(receipts)
+    }
+
+    /// Removes a receipt from the receipts, the totals and the exports on every own
+    /// device, together with the prices it wrote. It is archived, so the removal
+    /// reaches devices that are offline now.
+    pub fn archive_receipt(&self, sync_id: &str) -> Result<(), String> {
+        self.local_archive_receipt(sync_id)
+    }
+
+    /// Removes a store from the list of stores. Its receipts stay, with its name.
+    pub fn archive_store(&self, sync_id: &str) -> Result<(), String> {
+        self.archive_active(
+            local::LocalEntity::Store,
+            sync_id,
+            "Trgovina nije pronađena ili je već obrisana",
+        )
     }
 
     fn get_receipt_items(&self, receipt_id: i64) -> Result<Vec<CartItem>, String> {
@@ -915,6 +976,12 @@ impl Database {
     }
 
     pub fn import_sync_bundle(&self, bundle: &SyncBundle) -> Result<(usize, usize, usize), String> {
+        self.import_legacy_bundle(bundle)
+            .map(|done| (done.stores, done.products, done.lists))
+    }
+
+    /// `import_sync_bundle`, also saying which receipts were left to the exchange.
+    pub fn import_legacy_bundle(&self, bundle: &SyncBundle) -> Result<LegacyImport, String> {
         if bundle.version != 1 {
             return Err("Nepodrzana inacica legacy paketa".into());
         }
@@ -926,6 +993,9 @@ impl Database {
             bundle.sas_code.as_deref(),
             bundle.role,
         )?;
+        // The source is one of this network's members, so its signed records reach
+        // here by exchange too.
+        let paired = member_shared_lists.is_some();
 
         let effective_list_filter = member_shared_lists
             .as_deref()
@@ -1062,6 +1132,7 @@ impl Database {
             }
         }
 
+        let mut receipts_left_to_exchange = 0usize;
         if effective_role == PeerRole::OwnDevice {
             for receipt in &bundle.receipts {
                 let exists: bool = tx
@@ -1075,13 +1146,22 @@ impl Database {
                     continue;
                 }
 
-                let resolved_store_id = resolve_legacy_store(
+                let resolved_store_id = match resolve_legacy_store(
                     &tx,
                     bundle,
                     Some(receipt.store_id),
                     Some(&receipt.store_name),
-                )?
-                .ok_or("Nedostaje trgovina legacy racuna")?;
+                )? {
+                    Some(id) => id,
+                    // The paired device has this receipt signed with its own store; a
+                    // store made up here would give it a second one, which neither
+                    // device would ever accept from the other.
+                    None if paired => {
+                        receipts_left_to_exchange += 1;
+                        continue;
+                    }
+                    None => insert_removed_store(&tx, &receipt.store_name)?,
+                };
 
                 let normalized_items: Vec<CartItem> = receipt
                     .items
@@ -1322,7 +1402,12 @@ impl Database {
         tx.commit()
             .map_err(|e| format!("Greska potvrde uvoza paketa: {e}"))?;
 
-        Ok((added_stores, merged_products, added_lists))
+        Ok(LegacyImport {
+            stores: added_stores,
+            products: merged_products,
+            lists: added_lists,
+            receipts_left_to_exchange,
+        })
     }
 }
 
@@ -1331,16 +1416,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn seeds_default_stores_and_adds_custom_store() {
+    fn a_new_database_has_only_the_stores_the_person_adds() {
         let db = Database::open_in_memory().expect("in-memory db");
-        let stores = db.list_stores().expect("list stores");
-        assert_eq!(stores.len(), 5);
+        assert!(db.list_stores().expect("list stores").is_empty());
 
         let plodine = db
             .add_store("Plodine", "Rijeka", "#EF4444")
             .expect("add custom store");
         assert_eq!(plodine.name, "Plodine");
-        assert_eq!(db.list_stores().expect("list").len(), 6);
+        assert_eq!(db.list_stores().expect("list").len(), 1);
     }
 
     #[test]
@@ -1386,8 +1470,10 @@ mod tests {
     #[test]
     fn saves_receipt_atomically_and_recalculates_totals_consistently() {
         let db = Database::open_in_memory().expect("db");
-        let stores = db.list_stores().expect("stores");
-        let store_id = stores[0].id;
+        let store_id = db
+            .add_store("Super Konzum", "Zagreb", "#DC2626")
+            .expect("store")
+            .id;
 
         // Caller passes an inconsistent total_cents (999) for 2 * 149 = 298
         let items = vec![CartItem {
@@ -1507,9 +1593,10 @@ mod tests {
     #[test]
     fn family_export_filters_by_shared_lists_and_excludes_receipts() {
         let db = Database::open_in_memory().expect("db");
-        let stores = db.list_stores().expect("stores");
-        let konzum = &stores[0];
-        let lidl = &stores[2];
+        let konzum = &db
+            .add_store("Super Konzum", "Zagreb", "#DC2626")
+            .expect("konzum");
+        let lidl = &db.add_store("Lidl", "Zagreb", "#D97706").expect("lidl");
 
         let l1 = db
             .create_shopping_list("Obiteljska subota", Some(konzum.id))

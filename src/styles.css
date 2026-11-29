@@ -1447,3 +1447,17 @@ a.btn {
   text-decoration: none;
   justify-content: center;
 }
+
+.shop-chooser {
+  display: grid;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.pair-question {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}

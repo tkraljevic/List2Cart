@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { calcLineCents, formatCents } from "../src/api";
+import { calcLineCents, formatCents, parseEuroCents } from "../src/api";
 
 test("UI matches Rust integer cent rounding and unit conversion", () => {
   expect(calcLineCents(1.005, "kom", 100)).toBe(101);
@@ -17,4 +17,14 @@ test("UI rejects nonfinite, excessive precision and unsafe amounts", () => {
   }
   expect(calcLineCents(2, "kom", Number.MAX_SAFE_INTEGER)).toBe(0);
   expect(calcLineCents(1, "kom", Number.MAX_SAFE_INTEGER + 1)).toBe(0);
+});
+
+test("amounts are read the way people type them, and a wrong one is not guessed", () => {
+  expect(parseEuroCents("")).toBe(0);
+  expect(parseEuroCents("12,49")).toBe(1249);
+  expect(parseEuroCents("2,5 €")).toBe(250);
+  expect(parseEuroCents("3.49")).toBe(349);
+  expect(parseEuroCents("1.234,56")).toBe(123456);
+  expect(parseEuroCents("1.234.567,89")).toBe(123456789);
+  for (const wrong of ["-2,00", "1.234", "1,234", "abc", "12,4,9", "1..2"]) expect(parseEuroCents(wrong)).toBeNull();
 });

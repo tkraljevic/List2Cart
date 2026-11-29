@@ -1,5 +1,5 @@
 import {test,expect} from "bun:test";
-import {CHAINS,archiveNote,branchName,branchesNear,chainForStoreName,chainLocative,chainName,chainSearchLabel,fold,matchLocalProducts,rankOffers,suggestPicks} from "../src/ui/commerce/quick-find";
+import {CHAINS,archiveNote,branchName,branchesNear,chainForStoreName,chainLocative,chainName,chainSearchLabel,chainsWithoutStore,fold,homeBranchFor,matchLocalProducts,myStoreRows,rankOffers,renderQuickFind,suggestPicks} from "../src/ui/commerce/quick-find";
 
 test("chains from the cijene.dev archive get names, and a button label even without a known locative",()=>{
  expect(chainSearchLabel("tommy")).toBe("U Tommyju");
@@ -17,8 +17,9 @@ test("chains from the cijene.dev archive get names, and a button label even with
 test("only directly read chains are picked for the user; archive chains wait for their choice",()=>{
  const src=(chain:string,label:string,postal:string):PriceSource=>({chain,label,url:`https://x/${chain}/${label}`,price_date:"2026-11-19",branch_key:`${chain}:${label}`,postal_code:postal});
  const all:ChainSources[]=[{chain:"konzum",error:null,sources:[src("konzum","SUPER ZAGREB","10000")]},{chain:"tommy",error:null,sources:[src("tommy","supermarket Zagreb","10000")]}];
- expect(Object.keys(suggestPicks(all,"10000",[]))).toEqual(["konzum"]);
- expect(Object.keys(suggestPicks(all,"10000",[{chain:"tommy",branch_key:"tommy:supermarket Zagreb",label:""}])).sort()).toEqual(["konzum","tommy"]);
+ expect(Object.keys(suggestPicks(all,"10000",[]))).toEqual([]);
+ expect(Object.keys(suggestPicks(all,"10000",[],["konzum"]))).toEqual(["konzum"]);
+ expect(Object.keys(suggestPicks(all,"10000",[{chain:"tommy",branch_key:"tommy:supermarket Zagreb",label:""}],["konzum"])).sort()).toEqual(["konzum","tommy"]);
  const results=[{chain:"tommy",branch_label:"",error:null,results:{source:{chain:"tommy",label:"",url:"",price_date:"2026-11-19"},fetched_at:"",total_matches:0,products:[]}},{chain:"konzum",branch_label:"",error:null,results:{source:{chain:"konzum",label:"",url:"",price_date:"2026-11-19"},fetched_at:"",total_matches:0,products:[]}}];
  const note=archiveNote(results,v=>String(v));
  expect(note).toContain("Podaci za Tommy:");
@@ -80,8 +81,10 @@ test("branches are found by town or by a nearby postal code",()=>{
  expect(branchesNear(mixed,"10410").get("kaufland")!.length).toBe(1);
  const online:ChainSources[]=[{chain:"konzum",error:null,sources:[source("konzum","INTERNET ZAGREBAČKA AVENIJA 7 10000 ZAGREB","10000"),source("konzum","SUPER ZAGREB","10000")]}];
  expect(branchesNear(online,"zagreb").get("konzum")!.map(s=>s.label)).toEqual(["SUPER ZAGREB","INTERNET ZAGREBAČKA AVENIJA 7 10000 ZAGREB"]);
- const picks=suggestPicks(all,"zagreb",[]);
+ expect(suggestPicks(all,"zagreb",[])).toEqual({});
+ const picks=suggestPicks(all,"zagreb",[],["konzum","spar","lidl"]);
  expect(Object.keys(picks).sort()).toEqual(["konzum","spar"]);
+ expect(suggestPicks(online,"zagreb",[],["konzum"]).konzum).toBe("https://konzum/SUPER ZAGREB");
 });
 
 test("a saved branch stays picked when the place is searched again",()=>{
@@ -102,4 +105,32 @@ test("a chain with one price list for every shop is offered in every town",()=>{
  const all:ChainSources[]=[{chain:"dm",error:null,sources:[{chain:"dm",label:"Sve poslovnice (iste cijene)",url:"https://api.cijene.dev/x#dm/all",price_date:"2026-11-19",branch_key:"dm:all",postal_code:null}]}];
  expect(branchesNear(all,"31000").get("dm")!.length).toBe(1);
  expect(branchesNear(all,"Osijek").get("dm")!.length).toBe(1);
+});
+
+test("saved branches belong to the user's stores, and a chain without a store is named once",()=>{
+ const store=(id:number,name:string)=>({id,sync_id:`s${id}`,name,location:"",color:"#1768D1",item_count:0,updated_at:""});
+ const stores=[store(1,"Super Konzum"),store(2,"Pekara Klas")];
+ const home=[{chain:"konzum",branch_key:"konzum:1",label:"Ilica 1 Zagreb"},{chain:"lidl",branch_key:"lidl:7",label:"Dubrava Zagreb"}];
+ const rows=myStoreRows(stores,home);
+ expect(rows.map(r=>[r.name,r.branch?.chain??null,r.store?.id??null])).toEqual([["Super Konzum","konzum",1],["Pekara Klas",null,2],["Lidl","lidl",null]]);
+ expect(chainsWithoutStore(stores,home)).toEqual(["lidl"]);
+ expect(homeBranchFor("Super Konzum",home)?.branch_key).toBe("konzum:1");
+ expect(homeBranchFor("Pekara Klas",home)).toBeUndefined();
+});
+
+test("before typing, the list field says which stores it searches",()=>{
+ const state={query:"",busy:false,error:"",results:null,searchedQuery:""};
+ const escape=(v:unknown)=>String(v);
+ const home=[{chain:"konzum",branch_key:"konzum:1",label:"Ilica 1"},{chain:"lidl",branch_key:"lidl:7",label:"Dubrava"}];
+ expect(renderQuickFind(state,{local:[],home,escape})).toContain("Tražim u tvojim trgovinama: Konzum, Lidl");
+ expect(renderQuickFind(state,{local:[],home:[],escape})).toContain("Odaberi svoje trgovine");
+});
+
+test("without internet the suggestions say so, not that the product is missing",()=>{
+ const escape=(v:unknown)=>String(v);
+ const home=[{chain:"konzum",branch_key:"konzum:1",label:"Ilica 1"}];
+ const state={query:"mlijeko",busy:false,error:"",searchedQuery:"mlijeko",results:[{chain:"konzum",branch_label:"",error:"error sending request",results:null}]};
+ const html=renderQuickFind(state,{local:[],home,escape});
+ expect(html).toContain("Provjeri internet");
+ expect(html).not.toContain("nema proizvoda");
 });

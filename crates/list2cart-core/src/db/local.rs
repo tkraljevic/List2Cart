@@ -11,7 +11,7 @@ use syncnet::identity::{
     generate_signing_key, load_key, load_or_create_key, parse_public_key, principal_id_from_key,
     verifying_key_to_base64,
 };
-use syncnet::trust::{NetworkKey, Validity};
+use syncnet::trust::{NetworkKey, TrustError, Validity};
 
 const ID_NAMESPACE: Uuid = Uuid::from_u128(0x6c32632d_6c6f_4361_8c69_64656e746974);
 const ENTITIES: [&str; 7] = [
@@ -162,6 +162,39 @@ impl LocalEntity {
 
 fn sql_error(e: rusqlite::Error) -> String {
     format!("Greska lokalne promjene: {e}")
+}
+
+/// The own membership and role are still checked when the database opens, but time
+/// alone does not stop it opening: sync and signed writes refuse an expired record
+/// themselves. A wrong signature, key or network is still an error.
+fn unless_expired(checked: Result<(), TrustError>) -> Result<(), String> {
+    match checked {
+        Ok(()) | Err(TrustError::Expired) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// What a picture that fails its check does to a product write.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BadImage {
+    /// The catalog says why the picture cannot be kept.
+    Reject,
+    /// A receipt is saved anyway; the product keeps the picture it had.
+    Skip,
+}
+
+/// Decodes a picture the person chose, with a plain reason when it cannot be kept.
+fn chosen_image(data_url: &str) -> Result<(String, Vec<u8>), String> {
+    crate::content::parse_image_data_url(data_url).map_err(|_| {
+        let encoded = data_url.split_once(',').map_or("", |(_, p)| p.trim());
+        let padding = encoded.bytes().rev().take_while(|b| *b == b'=').count();
+        let decoded = (encoded.len() / 4 * 3).saturating_sub(padding);
+        if decoded > crate::content::MAX_CONTENT_BYTES {
+            "Slika je prevelika. Najveća dopuštena veličina je 1,5 MB.".to_owned()
+        } else {
+            "Slika nije spremljena. Odaberite sliku u obliku PNG, JPEG, WebP ili GIF.".to_owned()
+        }
+    })
 }
 
 fn stable_id(principal: &str, kind: &str, value: &str) -> String {
@@ -641,12 +674,11 @@ impl Database {
             else {
                 return Err("Neispravan tip clanstva".into());
             };
-            m.verify(
+            unless_expired(m.verify(
                 &self.identity.network_public,
                 &self.identity.key.verifying_key(),
                 now,
-            )
-            .map_err(|e| e.to_string())?;
+            ))?;
             let existing_role: Option<String> = tx.query_row("SELECT raw_json FROM sync_trust_records WHERE kind='member_role' AND subject_key=?1", [&public.device_public_key], |r| r.get(0)).optional().map_err(sql_error)?;
             if let Some(role_json) = existing_role {
                 let ControlPayload::MemberRole(r) = serde_json::from_str(&role_json)
@@ -654,12 +686,11 @@ impl Database {
                 else {
                     return Err("Neispravan tip uloge clanstva".into());
                 };
-                r.verify(
+                unless_expired(r.verify(
                     &self.identity.network_public,
                     &self.identity.key.verifying_key(),
                     now,
-                )
-                .map_err(|e| e.to_string())?;
+                ))?;
                 if r.principal_id != self.identity.principal {
                     return Err("Clanstvo je vezano uz drugu osobu".into());
                 }
@@ -751,7 +782,6 @@ impl Database {
             return Err("Nedostaje potvrdeno clanstvo uredjaja".into());
         }
         tx.commit().map_err(sql_error)?;
-        self.seed_default_stores()?;
         let tx = self.conn.unchecked_transaction().map_err(sql_error)?;
         if setting(&tx, "local_snapshot_bootstrap_v1")?.is_none() {
             self.capture_existing(&tx)?;
@@ -775,53 +805,47 @@ impl Database {
         tx.commit().map_err(sql_error)
     }
 
-    pub(super) fn local_seed_stores(&self) -> Result<(), String> {
-        // A paired replica receives the catalog; pre-seeding can collide with legacy IDs.
-        if self.identity.network_key.is_none() {
-            return Ok(());
-        }
-        let tx = self.conn.unchecked_transaction().map_err(sql_error)?;
-        if setting(&tx, "default_stores_seeded")?.is_some() {
-            return Ok(());
-        }
-        let existing: i64 = tx
-            .query_row("SELECT COUNT(*) FROM stores", [], |r| r.get(0))
-            .map_err(sql_error)?;
-        if existing > 0 {
-            tx.execute("INSERT INTO settings(key,value) VALUES ('default_stores_seeded','existing catalog')",[]).map_err(sql_error)?;
-            return tx.commit().map_err(sql_error);
-        }
-        for (name, location, color) in [
-            ("Super Konzum", "Zagreb", "#DC2626"),
-            ("Kaufland", "Zagreb", "#1768D1"),
-            ("Lidl", "Zagreb", "#D97706"),
-            ("Spar", "Zagreb", "#16A34A"),
-            ("DM Drogerie Markt", "Centar", "#0284C7"),
-        ] {
-            let id = stable_id(&self.identity.principal, "default_store", name);
-            let changed = tx.execute("INSERT INTO stores(sync_id,name,location,color,updated_at) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(sync_id) DO NOTHING",
-                params![id,name,location,color,Utc::now().to_rfc3339()]).map_err(sql_error)?;
-            if changed > 0 {
-                self.record_snapshot(&tx, "stores", &id)?;
-            }
-        }
-        tx.execute(
-            "INSERT INTO settings(key,value) VALUES ('default_stores_seeded','done')",
-            [],
-        )
-        .map_err(sql_error)?;
-        tx.commit().map_err(sql_error)
-    }
-
     pub(super) fn local_add_store(
         &self,
         name: &str,
         location: &str,
         color: &str,
     ) -> Result<Store, String> {
-        if name.trim().is_empty() {
-            return Err("Naziv trgovine je prazan".into());
+        if let Some(existing) = self.active_store_named(name)? {
+            return Ok(existing);
         }
+        self.insert_store(name, location, color)
+    }
+
+    /// A store pulled from PocketBase: an active store with the name is returned, and a
+    /// name the user archived stays archived (None, nothing written).
+    pub(super) fn local_add_pulled_store(
+        &self,
+        name: &str,
+        location: &str,
+        color: &str,
+    ) -> Result<Option<Store>, String> {
+        if let Some(existing) = self.active_store_named(name)? {
+            return Ok(Some(existing));
+        }
+        let wanted = store_name_key(name)?;
+        let archived = string_rows(&self.conn, "SELECT name FROM stores WHERE archived=1")?;
+        if archived.iter().any(|n| n.trim().to_lowercase() == wanted) {
+            return Ok(None);
+        }
+        self.insert_store(name, location, color).map(Some)
+    }
+
+    /// One active store per name; Rust lowercases what SQLite's LOWER leaves (č, Đ).
+    fn active_store_named(&self, name: &str) -> Result<Option<Store>, String> {
+        let wanted = store_name_key(name)?;
+        Ok(self
+            .list_stores()?
+            .into_iter()
+            .find(|s| s.name.trim().to_lowercase() == wanted))
+    }
+
+    fn insert_store(&self, name: &str, location: &str, color: &str) -> Result<Store, String> {
         let id = Uuid::new_v4().to_string();
         let tx = self.conn.unchecked_transaction().map_err(sql_error)?;
         tx.execute(
@@ -843,26 +867,30 @@ impl Database {
             .ok_or("Trgovina nije pronadjena nakon upisa".into())
     }
 
-    fn write_product(&self, tx: &Connection, input: &UpsertProductInput<'_>) -> Result<(), String> {
-        let matches: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM products WHERE barcode=?1 AND archived=0",
-                [input.barcode.trim()],
-                |r| r.get(0),
-            )
-            .map_err(sql_error)?;
-        if matches > 1 {
-            return Err("Vise artikala ima isti barkod; prvo razrijesite sukob identiteta".into());
-        }
+    /// Writes a product and, for a price with a store, one row of its price history.
+    /// `now` is that row's time: a receipt passes its own, so deleting the receipt
+    /// finds the prices it wrote. `store_sync_id` is the store the price was seen in (a
+    /// receipt knows it); without it the store is found by name, an active one first.
+    fn write_product(
+        &self,
+        tx: &Connection,
+        input: &UpsertProductInput<'_>,
+        bad_image: BadImage,
+        now: &str,
+        store_sync_id: Option<&str>,
+    ) -> Result<(), String> {
         if input.barcode.trim().is_empty()
             || input.name.trim().is_empty()
             || !(0..=crate::calc::MAX_SAFE_CENTS).contains(&input.price_cents)
         {
             return Err("Neispravan naziv, barkod ili cijena".into());
         }
+        // Two active rows with one barcode (an identity conflict) take the newest, as
+        // get_product reads it; the conflict card still offers to merge them.
         let existing: Option<(String, bool)> = tx
             .query_row(
-                "SELECT sync_id,archived FROM products WHERE barcode=?1 ORDER BY archived,sync_id LIMIT 1",
+                "SELECT sync_id,archived FROM products WHERE barcode=?1
+                 ORDER BY archived, updated_at DESC, sync_id DESC LIMIT 1",
                 [input.barcode.trim()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -874,27 +902,32 @@ impl Database {
         let id = existing.map(|(id, _)| id).unwrap_or_else(|| {
             stable_id(&self.identity.principal, "product", input.barcode.trim())
         });
-        let now = Utc::now().to_rfc3339();
         let new_image_hash = match input
             .image_data_url
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(raw_url) => {
-                let (mime, bytes) = crate::content::parse_image_data_url(raw_url)?;
-                let channel = format!("private:{}", self.identity.principal);
-                crate::content::store_verified_blob(
-                    tx,
-                    self.blobs_dir().as_deref(),
-                    None,
-                    &mime,
-                    &bytes,
-                    "local",
-                    Some(("products", &id, &channel)),
-                )?
-            }
+            // The picture is checked before anything is stored, so skipping it is clean.
+            Some(raw_url) => match chosen_image(raw_url) {
+                Ok((mime, bytes)) => {
+                    let channel = format!("private:{}", self.identity.principal);
+                    crate::content::store_verified_blob(
+                        tx,
+                        self.blobs_dir().as_deref(),
+                        None,
+                        &mime,
+                        &bytes,
+                        "local",
+                        Some(("products", &id, &channel)),
+                    )?
+                }
+                Err(_) if bad_image == BadImage::Skip => String::new(),
+                Err(reason) => return Err(reason),
+            },
             None => String::new(),
         };
+        // A price of 0 changes neither the last price nor its store, and an empty
+        // store name keeps the store the last price was seen in.
         tx.execute(
             "INSERT INTO products(barcode,sync_id,name,category,default_unit,last_price_cents,last_store_name,image_data_url,image_hash,updated_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,NULL,?8,?9)
@@ -902,8 +935,10 @@ impl Database {
                 name=excluded.name,
                 category=excluded.category,
                 default_unit=excluded.default_unit,
-                last_price_cents=excluded.last_price_cents,
-                last_store_name=excluded.last_store_name,
+                last_price_cents=CASE WHEN excluded.last_price_cents > 0
+                    THEN excluded.last_price_cents ELSE products.last_price_cents END,
+                last_store_name=CASE WHEN excluded.last_price_cents > 0 AND excluded.last_store_name != ''
+                    THEN excluded.last_store_name ELSE products.last_store_name END,
                 image_data_url=CASE WHEN excluded.image_hash != '' THEN NULL ELSE products.image_data_url END,
                 image_hash=CASE WHEN excluded.image_hash != '' THEN excluded.image_hash ELSE products.image_hash END,
                 updated_at=excluded.updated_at",
@@ -922,10 +957,22 @@ impl Database {
         .map_err(sql_error)?;
         self.record_snapshot(tx, "products", &id)?;
         if input.price_cents > 0 && !input.store_name.trim().is_empty() {
+            let store_sync_id = match store_sync_id {
+                Some(store) => store.to_owned(),
+                None => tx
+                    .query_row(
+                        "SELECT sync_id FROM stores WHERE name=?1 ORDER BY archived, id LIMIT 1",
+                        [input.store_name.trim()],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(sql_error)?
+                    .unwrap_or_default(),
+            };
             let price_id = Uuid::new_v4().to_string();
             tx.execute("INSERT INTO price_history(sync_id,barcode,store_name,price_cents,recorded_at,updated_at,product_sync_id,store_sync_id)
-                VALUES (?1,?2,?3,?4,?5,?5,?6,COALESCE((SELECT sync_id FROM stores WHERE name=?3),''))",
-                params![price_id,input.barcode.trim(),input.store_name.trim(),input.price_cents,now,id]).map_err(sql_error)?;
+                VALUES (?1,?2,?3,?4,?5,?5,?6,?7)",
+                params![price_id,input.barcode.trim(),input.store_name.trim(),input.price_cents,now,id,store_sync_id]).map_err(sql_error)?;
             self.record_snapshot(tx, "price_history", &price_id)?;
         }
         Ok(())
@@ -936,7 +983,7 @@ impl Database {
         input: &UpsertProductInput<'_>,
     ) -> Result<Product, String> {
         let tx = self.conn.unchecked_transaction().map_err(sql_error)?;
-        self.write_product(&tx, input)?;
+        self.write_product(&tx, input, BadImage::Reject, &Utc::now().to_rfc3339(), None)?;
         tx.commit().map_err(sql_error)?;
         self.get_product(input.barcode)?
             .ok_or("Artikl nije pronadjen nakon upisa".into())
@@ -953,13 +1000,17 @@ impl Database {
             return Err("Iznos racuna je izvan podrzanog raspona".into());
         }
         let tx = self.conn.unchecked_transaction().map_err(sql_error)?;
-        let (store_sync, actual_name): (String, String) = tx
+        let store: Option<(String, String)> = tx
             .query_row(
                 "SELECT sync_id,name FROM stores WHERE id=?1 AND archived=0",
                 [store_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
+            .optional()
             .map_err(sql_error)?;
+        let Some((store_sync, actual_name)) = store else {
+            return Err(removed_store_message(&tx, store_id, store_name));
+        };
         if actual_name != store_name.trim() {
             return Err("Naziv trgovine ne odgovara odabranom identitetu".into());
         }
@@ -1010,6 +1061,9 @@ impl Database {
                         store_name: &actual_name,
                         image_data_url: item.image_data_url.as_deref(),
                     },
+                    BadImage::Skip,
+                    &now,
+                    Some(&store_sync),
                 )?;
             }
         }
@@ -1102,6 +1156,21 @@ impl Database {
         if archived {
             return Err("Popis je arhiviran".into());
         }
+        // A store removed since the list was made does not stop the copy; the copy
+        // just has no store.
+        let store_id = match store_id {
+            Some(sid) => {
+                let active: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM stores WHERE id=?1 AND archived=0)",
+                        [sid],
+                        |r| r.get(0),
+                    )
+                    .map_err(sql_error)?;
+                active.then_some(sid)
+            }
+            None => None,
+        };
         let is_shared = self
             .channel_for(&tx, "shopping_lists", &sync_id)?
             .starts_with("list:");
@@ -1391,6 +1460,119 @@ impl Database {
         Ok(total)
     }
 
+    /// Archives a record that is still active; `missing` says otherwise.
+    pub(super) fn archive_active(
+        &self,
+        entity: LocalEntity,
+        sync_id: &str,
+        missing: &str,
+    ) -> Result<(), String> {
+        let active: bool = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM {} WHERE sync_id=?1 AND archived=0)",
+                    entity.table()
+                ),
+                [sync_id],
+                |r| r.get(0),
+            )
+            .map_err(sql_error)?;
+        if !active {
+            return Err(missing.into());
+        }
+        self.set_record_archived(entity, sync_id, true)
+    }
+
+    /// Archives a receipt together with the prices it wrote, in one transaction.
+    /// A receipt writes each price at its own time and in its own store
+    /// (`write_product`), so those rows are found by time, store, barcode and price.
+    /// A receipt saved before prices carried the receipt's time matches nothing and
+    /// keeps its prices. A product whose last price came from this receipt gets the
+    /// newest price left in its active history, or none.
+    pub(super) fn local_archive_receipt(&self, sync_id: &str) -> Result<(), String> {
+        let tx = self.conn.unchecked_transaction().map_err(sql_error)?;
+        let receipt: Option<(i64, String, String)> = tx
+            .query_row(
+                "SELECT id,created_at,store_name FROM receipts WHERE sync_id=?1 AND archived=0",
+                [sync_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(sql_error)?;
+        let Some((receipt_id, created_at, store_name)) = receipt else {
+            return Err("Račun nije pronađen ili je već obrisan".into());
+        };
+        // The price rows carry the store name trimmed.
+        let store_name = store_name.trim();
+        tx.execute("UPDATE receipts SET archived=1 WHERE id=?1", [receipt_id])
+            .map_err(sql_error)?;
+        self.record_snapshot(&tx, "receipts", sync_id)?;
+
+        let prices: Vec<(String, String, i64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT ph.sync_id,ph.product_sync_id,ph.price_cents FROM price_history ph
+                     WHERE ph.archived=0 AND ph.recorded_at=?1 AND ph.store_name=?2
+                       AND EXISTS(SELECT 1 FROM receipt_items ri WHERE ri.receipt_id=?3
+                                  AND ri.barcode=ph.barcode AND ri.unit_price_cents=ph.price_cents)
+                     ORDER BY ph.id",
+                )
+                .map_err(sql_error)?;
+            stmt.query_map(params![created_at, store_name, receipt_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(sql_error)?
+            .collect::<Result<_, _>>()
+            .map_err(sql_error)?
+        };
+        let mut removed: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+        for (price_id, product_id, cents) in &prices {
+            self.set_archived_in(&tx, "price_history", price_id, true)?;
+            if !product_id.is_empty() {
+                removed.entry(product_id.clone()).or_default().push(*cents);
+            }
+        }
+        for (product_id, cents) in removed {
+            let current: Option<(String, i64, String)> = tx
+                .query_row(
+                    "SELECT barcode,last_price_cents,last_store_name FROM products WHERE sync_id=?1",
+                    [&product_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(sql_error)?;
+            let Some((barcode, last_price, last_store)) = current else {
+                continue;
+            };
+            // A later price (one typed in by hand, say) is not this receipt's to undo.
+            if last_store != store_name || !cents.contains(&last_price) {
+                continue;
+            }
+            let (price, store): (i64, String) = tx
+                .query_row(
+                    "SELECT price_cents,store_name FROM price_history
+                     WHERE archived=0 AND (product_sync_id=?1 OR (product_sync_id='' AND barcode=?2))
+                     ORDER BY recorded_at DESC, id DESC LIMIT 1",
+                    params![product_id, barcode],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(sql_error)?
+                .unwrap_or_default();
+            if price == last_price && store == last_store {
+                continue;
+            }
+            tx.execute(
+                "UPDATE products SET last_price_cents=?1,last_store_name=?2,updated_at=?3 WHERE sync_id=?4",
+                params![price, store, Utc::now().to_rfc3339(), product_id],
+            )
+            .map_err(sql_error)?;
+            self.record_snapshot(&tx, "products", &product_id)?;
+        }
+        tx.commit().map_err(sql_error)
+    }
+
     /// Explicit archive/restore: no physical DELETE, so offline peers retain tombstones.
     pub fn set_record_archived(
         &self,
@@ -1568,6 +1750,38 @@ fn ensure_active(conn: &Connection, table: &str, id: i64) -> Result<(), String> 
     Ok(())
 }
 
+/// What saving a receipt says when its store was removed or never existed. The name
+/// the person chose comes first, then the name the removed store still has.
+fn removed_store_message(conn: &Connection, store_id: i64, store_name: &str) -> String {
+    let name = Some(store_name.trim().to_owned())
+        .filter(|n| !n.is_empty())
+        .or_else(|| {
+            conn.query_row("SELECT name FROM stores WHERE id=?1", [store_id], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+            .ok()
+            .flatten()
+            .map(|n| n.trim().to_owned())
+            .filter(|n| !n.is_empty())
+        });
+    match name {
+        Some(name) => format!(
+            "Trgovina {name} više nije među tvojim trgovinama. Odaberi drugu trgovinu kupnje."
+        ),
+        None => "Ta trgovina više nije među tvojim trgovinama. Odaberi drugu trgovinu kupnje."
+            .to_owned(),
+    }
+}
+
+/// The form two store names are compared in.
+fn store_name_key(name: &str) -> Result<String, String> {
+    if name.trim().is_empty() {
+        return Err("Naziv trgovine je prazan".into());
+    }
+    Ok(name.trim().to_lowercase())
+}
+
 fn string_rows(conn: &Connection, sql: &str) -> Result<Vec<String>, String> {
     let mut stmt = conn.prepare(sql).map_err(sql_error)?;
     stmt.query_map([], |r| r.get(0))
@@ -1593,8 +1807,11 @@ fn snapshot(conn: &Connection, entity: &str, id: &str) -> Result<(String, bool),
         "products" => {
             "SELECT json_object('sync_id',p.sync_id,'barcode',p.barcode,'name',p.name,'category',p.category,'default_unit',p.default_unit,'last_price_cents',p.last_price_cents,'last_store_name',p.last_store_name,'image_data_url',NULL,'image_hash',NULLIF(p.image_hash,''),'image_mime',(SELECT b.mime FROM content_blobs b WHERE b.hash=p.image_hash),'image_bytes',COALESCE((SELECT b.size_bytes FROM content_blobs b WHERE b.hash=p.image_hash),0),'updated_at',p.updated_at,'archived',json(CASE p.archived WHEN 0 THEN 'false' ELSE 'true' END)),p.archived FROM products p WHERE p.sync_id=?1"
         }
+        // A price's store never changes once signed (peers refuse a version that moves
+        // it), so the signed store comes first, then the row's own, and only a row never
+        // bound to a store looks one up by name.
         "price_history" => {
-            "SELECT json_object('sync_id',ph.sync_id,'barcode',ph.barcode,'product_sync_id',p.sync_id,'store_sync_id',COALESCE(s.sync_id,''),'store_name',ph.store_name,'price_cents',ph.price_cents,'recorded_at',ph.recorded_at,'updated_at',CASE ph.updated_at WHEN '' THEN ph.recorded_at ELSE ph.updated_at END,'archived',json(CASE ph.archived WHEN 0 THEN 'false' ELSE 'true' END)),ph.archived FROM price_history ph JOIN products p ON p.barcode=ph.barcode LEFT JOIN stores s ON s.name=ph.store_name WHERE ph.sync_id=?1"
+            "SELECT json_object('sync_id',ph.sync_id,'barcode',ph.barcode,'product_sync_id',COALESCE(NULLIF(ph.product_sync_id,''),p.sync_id),'store_sync_id',COALESCE((SELECT json_extract(v.payload,'$.store_sync_id') FROM record_versions v WHERE v.entity='price_history' AND v.entity_id=ph.sync_id AND v.signature!='' AND v.legacy_imported=0 ORDER BY v.version_id DESC LIMIT 1),NULLIF(ph.store_sync_id,''),(SELECT s.sync_id FROM stores s WHERE s.name=ph.store_name ORDER BY s.id LIMIT 1),''),'store_name',ph.store_name,'price_cents',ph.price_cents,'recorded_at',ph.recorded_at,'updated_at',CASE ph.updated_at WHEN '' THEN ph.recorded_at ELSE ph.updated_at END,'archived',json(CASE ph.archived WHEN 0 THEN 'false' ELSE 'true' END)),ph.archived FROM price_history ph JOIN products p ON p.barcode=ph.barcode WHERE ph.sync_id=?1"
         }
         "receipts" => {
             "SELECT json_object('sync_id',r.sync_id,'store_sync_id',s.sync_id,'store_name',r.store_name,'created_at',r.created_at,'cart_total_cents',r.cart_total_cents,'receipt_total_cents',r.receipt_total_cents,'difference_cents',r.difference_cents,'archived',json(CASE r.archived WHEN 0 THEN 'false' ELSE 'true' END)),r.archived FROM receipts r JOIN stores s ON s.id=r.store_id WHERE r.sync_id=?1"

@@ -1,5 +1,5 @@
 import {test,expect} from "bun:test";
-import {cartLinesFor,countItems,groupByStore,groupSummary,isListDone,openListsFirst,renderPlanItems,storeChoices,storeForGroup,storeKey,storesToVisit} from "../src/ui/commerce/list-items";
+import {cartLinesFor,countItems,groupByStore,groupSummary,isListDone,itemsForPurchase,openListsFirst,renderPlanItems,storeChoices,storeForGroup,storeKey,storesLeft,storesToVisit} from "../src/ui/commerce/list-items";
 import {renderListCards} from "../src/ui/commerce/lists";
 import {editPlannedItem,renderPlanEditor} from "../src/ui/commerce/plan-editor";
 import {formatCents} from "../src/api";
@@ -38,15 +38,15 @@ test("a list's card names only the stores that still have something to buy",()=>
 });
 
 test("rows stand under their stores once any item names one; a list without stores looks as before",()=>{
- const flat=renderPlanItems([item("Kruh",""),item("Sol","")],plain,"x");
+ const flat=renderPlanItems([item("Kruh",""),item("Sol","")],plain);
  expect(flat).not.toContain("plan-group");
  expect(flat.match(/class="plan-row/g)?.length).toBe(2);
- const grouped=renderPlanItems([item("Kruh",""),item("Mlijeko","Konzum",109),item("<b>Kava</b>","Lidl",349,true)],plain,"x");
+ const grouped=renderPlanItems([item("Kruh",""),item("Mlijeko","Konzum",109),item("<b>Kava</b>","Lidl",349,true)],plain);
  expect(grouped.indexOf("<h3>Konzum</h3>")).toBeLessThan(grouped.indexOf("<h3>Lidl</h3>"));
  expect(grouped.indexOf("<h3>Lidl</h3>")).toBeLessThan(grouped.indexOf("<h3>Bez trgovine</h3>"));
  expect(grouped).toContain("Sve kupljeno");
  expect(grouped.match(/data-toggle-plan=/g)?.length).toBe(3);
- const escaped=renderPlanItems([item("<b>Kava</b>","<i>Lidl</i>")],v=>String(v).replace(/</g,"&lt;"),"x");
+ const escaped=renderPlanItems([item("<b>Kava</b>","<i>Lidl</i>")],v=>String(v).replace(/</g,"&lt;"));
  expect(escaped).not.toContain("<b>");
  expect(escaped).not.toContain("<i>");
 });
@@ -86,14 +86,11 @@ test("a list is finished only when it has items and all are bought; finished lis
  expect(cards.match(/Završen</g)?.length).toBe(1);
 });
 
-test("only a store with something left to buy offers to start its purchase",()=>{
- const html=renderPlanItems([item("Mlijeko","Konzum"),item("Kava","Lidl",349,true),item("Kruh","")],plain,"x");
- expect(html.match(/data-shop-group=/g)?.length).toBe(2);
- expect(html).toContain(`data-shop-group="konzum"`);
- expect(html).toContain("Kupujem u trgovini Konzum");
- expect(html).toContain(`data-shop-group=""`);
- expect(html).toContain("Kupujem ovo");
- expect(html).not.toContain(`data-shop-group="lidl"`);
+test("store groups show what is left; the purchase starts from one button below the list",()=>{
+ const html=renderPlanItems([item("Mlijeko","Konzum"),item("Kava","Lidl",349,true),item("Kruh","")],plain);
+ expect(html).not.toContain("data-shop-group");
+ expect(html).not.toContain("data-remove-plan");
+ expect(html).toContain("<h3>Konzum</h3>");
 });
 
 test("an item is edited by the same rules as a cart line, and can move to another store",()=>{
@@ -106,5 +103,13 @@ test("an item is edited by the same rules as a cart line, and can move to anothe
  expect(html).toContain(`<option value="Super Konzum" selected>`);
  expect(html).toContain(`<option value="Lidl" >`);
  expect(html).toContain(`value="1,09"`);
- expect(renderPlanItems([milk],plain,"x")).toContain(`data-edit-plan="${milk.id}"`);
+ expect(renderPlanItems([milk],plain)).toContain(`data-edit-plan="${milk.id}"`);
+});
+
+test("a purchase in one store takes its items and those without a store; the rest wait",()=>{
+ const items=[item("Mlijeko","Konzum"),item("Kava","Lidl"),item("Kruh",""),item("Sir","Super Konzum",200,true)];
+ expect(itemsForPurchase(items,"konzum").map(i=>i.name)).toEqual(["Mlijeko","Kruh","Sir"]);
+ expect(itemsForPurchase(items,null).map(i=>i.name)).toEqual(["Mlijeko","Kava","Kruh","Sir"]);
+ expect(storesLeft(items).map(g=>g.label)).toEqual(["Konzum","Lidl"]);
+ expect(storesLeft([item("Kruh","")])).toEqual([]);
 });

@@ -871,11 +871,21 @@ fn signed_catalog_collisions_preserve_original_identity_and_allow_other_records(
     assert_eq!(conflicts.len(), 2);
     assert_eq!(conflicts[0].sync_ids, vec!["store-a", "store-b"]);
     assert_eq!(conflicts[1].sync_ids, vec!["product-a", "product-b"]);
-    assert!(db.get_product("collision-code").is_err());
-    assert!(db.get_product_store_prices("collision-code").is_err());
-    let before = db.ledger_stats().unwrap();
+    // Scanning goes on while the conflict waits to be merged: the newest record is
+    // read, the sync ID deciding a tie.
+    assert_eq!(
+        db.get_product("collision-code").unwrap().unwrap().sync_id,
+        "product-b"
+    );
     assert!(
-        db.upsert_product(&crate::db::UpsertProductInput {
+        db.get_product_store_prices("collision-code")
+            .unwrap()
+            .is_empty()
+    );
+    // These records are another person's, so this device still may not edit them.
+    let before = db.ledger_stats().unwrap();
+    let refused = db
+        .upsert_product(&crate::db::UpsertProductInput {
             barcode: "collision-code",
             name: "Ambiguous edit",
             category: "Opce",
@@ -884,8 +894,8 @@ fn signed_catalog_collisions_preserve_original_identity_and_allow_other_records(
             store_name: "",
             image_data_url: None,
         })
-        .is_err()
-    );
+        .unwrap_err();
+    assert!(refused.contains("Privatni kanal"), "{refused}");
     assert_eq!(
         serde_json::to_value(db.ledger_stats().unwrap()).unwrap(),
         serde_json::to_value(before).unwrap()

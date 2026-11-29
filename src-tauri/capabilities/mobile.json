@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/mobile-schema.json",
+  "identifier": "mobile",
+  "description": "Barcode scanning on phones (the scanner plugin exists only on Android and iOS) and leaving the app with the back button",
+  "platforms": ["android", "iOS"],
+  "windows": ["main"],
+  "permissions": ["barcode-scanner:default", "core:app:allow-exit"]
+}
