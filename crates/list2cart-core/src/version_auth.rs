@@ -16,12 +16,22 @@
 //! The shared shape does not cover everything the old one covers. List2Cart therefore
 //! takes it only when the fields it leaves out are fixed by the fields it covers, so that
 //! no relay can change them and every node stores the same row:
+//! - The payload must already be in the shape it has on the wire, the shape whose digest
+//!   is signed (`go_raw_json_vec`: compact, with `<`, `>`, `&`, U+2028 and U+2029
+//!   escaped). The signature covers only that shape, so `{"a": 1}` and `{"a":1}`, or `<`
+//!   and `\u003c`, carry the same signature. Taking only the wire shape leaves one text per
+//!   signature: a relay that adds a space or writes `<` instead of `\u003c` is refused, and
+//!   it cannot leave honest nodes with two different rows under one `version_id`.
 //! - `created_at` must be the whole second of `created_at_unix` in UTC, written with `Z`
 //!   (`2025-10-09T08:53:20Z`): no part of a second and no other offset.
 //! - `grant_ref` must be empty outside a `list:` channel. In a `list:` channel the payload
 //!   must be a JSON object whose field [`SHARED_LIST_GRANT_FIELD`] holds the very same
 //!   grant, so the signature over the payload covers it.
 //! - The signature after the tag must be canonical base64 of 64 bytes.
+//!
+//! These rules are List2Cart's, stricter than Go, and they fix how release 2 has to write
+//! the shared shape: the payload in the wire shape, `created_at` from
+//! [`format_utc`], the grant in the payload of a `list:` version.
 //!
 //! `author_pub_key`, `node_id`, `supersedes`, `schema_version` and `created_at_unix` are
 //! covered by the signature itself; `validate_version_metadata` binds the key to `node_id`.
@@ -33,6 +43,7 @@ use serde::Deserialize;
 use syncnet::identity::parse_public_key_bytes;
 use syncnet::trust::SignedVersionEnvelope;
 use syncnet::trust::rfc3339_unix::format_utc;
+use syncnet::wire::go_json::go_raw_json_vec;
 use syncnet::wire::version_signature::{VersionData, verify_version_signature};
 
 /// Marks a signature in the shared shape, in the `signature` field and column.
@@ -102,6 +113,9 @@ fn check_shared_binding(v: &Version) -> Result<(), String> {
     match STANDARD.decode(signature) {
         Ok(raw) if raw.len() == 64 && STANDARD.encode(&raw) == signature => {}
         _ => return Err("potpis nije zapisan kanonski".into()),
+    }
+    if go_raw_json_vec(v.payload.as_bytes()).as_deref() != Some(v.payload.as_bytes()) {
+        return Err("sadrzaj nije zapisan u obliku sa zice".into());
     }
     if v.created_at != format_utc(v.created_at_unix) {
         return Err("created_at nije cijela sekunda u UTC-u sa Z".into());

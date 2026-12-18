@@ -15,6 +15,7 @@ use crate::version_auth::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 use syncnet::trust::rfc3339_unix::{format_utc, parse_utc};
+use syncnet::wire::go_json::go_raw_json_vec;
 use syncnet::wire::version_signature::{VersionData, sign_version};
 
 fn vectors() -> Value {
@@ -214,6 +215,18 @@ fn shared_vectors_verify_and_a_wrong_signature_does_not() {
     assert!(verify_version_author(protocol, &from_vector("obicna")).is_ok());
     assert!(verify_author_signature(protocol, &from_vector("posebniZnakovi")).is_ok());
     assert!(verify_version_author(protocol, &from_vector("posebniZnakovi")).is_err());
+    // The payload is signed through its wire shape, so the spaced payload and its compact
+    // wire shape carry the same signature. List2Cart takes only the wire shape.
+    let spaced = from_vector("sadrzajSBrojevimaIBijegovima");
+    assert!(verify_author_signature(protocol, &spaced).is_ok());
+    let err = verify_version_author(protocol, &spaced).unwrap_err();
+    assert!(err.contains("obliku sa zice"), "{err}");
+    let mut compact = spaced.clone();
+    compact.payload =
+        String::from_utf8(go_raw_json_vec(spaced.payload.as_bytes()).unwrap()).unwrap();
+    assert_ne!(compact.payload, spaced.payload);
+    assert_eq!(compact.signature, spaced.signature);
+    assert!(verify_version_author(protocol, &compact).is_ok());
 
     // The shared edge table: the signature check ends as in Go for every edge.
     let plain = from_vector("obicna");
@@ -785,6 +798,35 @@ fn shared_versions_with_unbound_or_wrong_fields_are_refused() {
         r#","grant_ref":"grant-s"}"#
     );
     cases.push(("grant twice in payload", resigned(v), "grant_ref"));
+    // A relay changes only the spelling of the payload: the signature still holds, since
+    // it covers the wire shape, but the copy is not in that shape and is refused.
+    let mut v = good(73);
+    v.payload = v.payload.replacen(',', ", ", 1);
+    assert!(verify_author_signature(PROTOCOL_NAME, &v).is_ok());
+    cases.push(("payload with a space", v, "obliku sa zice"));
+    let mut named: Value = serde_json::from_str(&list_payload).unwrap();
+    named["name"] = Value::from("Kruh & <mlijeko>");
+    let named = serde_json::to_string(&named).unwrap();
+    let wire = String::from_utf8(go_raw_json_vec(named.as_bytes()).unwrap()).unwrap();
+    assert!(wire.contains(r"Kruh \u0026 \u003cmlijeko\u003e"), "{wire}");
+    let escaped = shared(
+        &f,
+        74,
+        "shopping_lists",
+        "list-a",
+        "list:list-a",
+        "grant-s",
+        wire,
+        &writer,
+    );
+    let mut unescaped = escaped.clone();
+    unescaped.payload = named;
+    assert!(verify_author_signature(PROTOCOL_NAME, &unescaped).is_ok());
+    cases.push((
+        "payload with < unescaped",
+        unescaped.clone(),
+        "obliku sa zice",
+    ));
     let mut v = shared(
         &f,
         72,
@@ -809,6 +851,13 @@ fn shared_versions_with_unbound_or_wrong_fields_are_refused() {
     }
     let report = f.apply(conn, std::slice::from_ref(&private_ok)).unwrap();
     assert!(report.rejected.is_empty(), "{:?}", report.rejected);
+    // The very version in the wire shape is taken in, and the copy a relay spelled
+    // otherwise does not replace it.
+    let report = f.apply(conn, std::slice::from_ref(&escaped)).unwrap();
+    assert!(report.rejected.is_empty(), "{:?}", report.rejected);
+    let report = f.apply(conn, std::slice::from_ref(&unescaped)).unwrap();
+    assert!(!report.rejected.is_empty());
+    assert_eq!(stored(conn, &escaped.version_id).as_ref(), Some(&escaped));
 
     // The same version_id once in the old shape and once in the shared one is a conflict,
     // and so is a second copy whose grant_ref or created_at a relay changed.
