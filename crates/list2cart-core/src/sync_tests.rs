@@ -16,6 +16,7 @@ use uuid::Uuid;
 mod acl_tests;
 mod family_tests;
 mod proof_order_tests;
+mod shared_signature_tests;
 
 struct Fixture {
     root: SigningKey,

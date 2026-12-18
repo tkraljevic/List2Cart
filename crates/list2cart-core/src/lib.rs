@@ -26,6 +26,7 @@ mod retail_archive;
 mod retail_zip;
 pub mod session;
 pub mod sync;
+pub mod version_auth;
 
 #[cfg(test)]
 mod sync_tests;
