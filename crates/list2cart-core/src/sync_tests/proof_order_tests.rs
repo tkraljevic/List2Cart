@@ -55,6 +55,7 @@ fn missing_author_proofs_can_arrive_in_either_order_and_replay_completes() {
         let report = apply_remote_versions(
             conn,
             ApplyContext {
+                settings: &ExchangeSettings::LIST2CART,
                 network_pub: &f.network.public,
                 peer_key: &f.network.public_b64(),
                 recipient_b64: Some(&f.network.public_b64()),
@@ -405,6 +406,7 @@ fn snapshot_and_family_recovery_succeed_after_author_and_admin_revocations_and_s
         apply_remote_versions(
             conn,
             ApplyContext {
+                settings: &ExchangeSettings::LIST2CART,
                 network_pub: &f.network.public,
                 peer_key: &f.network.public_b64(),
                 recipient_b64: Some(&f.network.public_b64()),
@@ -582,6 +584,7 @@ fn snapshot_and_family_recovery_succeed_after_author_and_admin_revocations_and_s
         principal: &'a str,
     ) -> crate::recovery::RecoveryContext<'a> {
         crate::recovery::RecoveryContext {
+            settings: &ExchangeSettings::LIST2CART,
             conn,
             key,
             network: &f.network.public,

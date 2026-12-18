@@ -184,6 +184,7 @@ fn historical_membership_uses_latest_issuance_without_privilege_fallback() {
     // Every control proof survives normal compaction.
     crate::ledger::auto_compact(
         conn,
+        &ExchangeSettings::LIST2CART,
         crate::ledger::CompactionPolicy {
             retention_days: 1,
             max_versions_per_record: 1,
@@ -270,6 +271,7 @@ fn expired_history_validates_old_writes_without_restoring_current_access() {
     assert_eq!(report.applied_versions, 3);
     let allowed = allowed_channels_for_recipient(
         conn,
+        &ExchangeSettings::LIST2CART,
         &f.network.public,
         &verifying_key_to_base64(&key.verifying_key()),
         f.now,
@@ -295,7 +297,14 @@ fn expired_history_validates_old_writes_without_restoring_current_access() {
     )
     .unwrap();
     assert!(
-        crate::apply::verify_domain_version_auth(conn, &f.network.public, &list, f.now).is_err()
+        crate::apply::verify_domain_version_auth(
+            conn,
+            &ExchangeSettings::LIST2CART,
+            &f.network.public,
+            &list,
+            f.now
+        )
+        .is_err()
     );
 }
 
@@ -385,6 +394,7 @@ fn expired_delegation_proves_historical_control_but_not_new_issuance() {
     assert!(
         crate::apply::verify_domain_version_auth(
             conn,
+            &ExchangeSettings::LIST2CART,
             &f.network.public,
             &with_grant(old.list(5, "list-a"), &key, "grant-a"),
             f.now
@@ -450,6 +460,7 @@ fn stable_control_ids_cannot_rebind_or_replay_old_memberships() {
     store_control_record(conn, &f.network.public, &first, f.now).unwrap();
     let allowed = allowed_channels_for_recipient(
         conn,
+        &ExchangeSettings::LIST2CART,
         &f.network.public,
         &verifying_key_to_base64(&key.verifying_key()),
         f.now - 30,
@@ -510,9 +521,15 @@ fn read_only_and_key_revocations_are_enforced_in_either_arrival_order() {
         );
         assert_eq!(f.apply(conn, &[attempt]).unwrap().rejected.len(), 1);
         assert!(
-            allowed_channels_for_recipient(conn, &f.network.public, &public, f.now)
-                .unwrap()
-                .contains("list:list-a"),
+            allowed_channels_for_recipient(
+                conn,
+                &ExchangeSettings::LIST2CART,
+                &f.network.public,
+                &public,
+                f.now
+            )
+            .unwrap()
+            .contains("list:list-a"),
             "the independent read grant remains active"
         );
         let wrong_target = revocation(
@@ -525,9 +542,15 @@ fn read_only_and_key_revocations_are_enforced_in_either_arrival_order() {
         let full = revocation(&f, &key, "clanstvo", "family");
         store_control_record(conn, &f.network.public, &full, f.now).unwrap();
         assert!(
-            allowed_channels_for_recipient(conn, &f.network.public, &public, f.now)
-                .unwrap()
-                .is_empty()
+            allowed_channels_for_recipient(
+                conn,
+                &ExchangeSettings::LIST2CART,
+                &f.network.public,
+                &public,
+                f.now
+            )
+            .unwrap()
+            .is_empty()
         );
         store_control_record(
             conn,
@@ -537,9 +560,15 @@ fn read_only_and_key_revocations_are_enforced_in_either_arrival_order() {
         )
         .unwrap();
         assert!(
-            allowed_channels_for_recipient(conn, &f.network.public, &public, f.now + 2)
-                .unwrap()
-                .is_empty(),
+            allowed_channels_for_recipient(
+                conn,
+                &ExchangeSettings::LIST2CART,
+                &f.network.public,
+                &public,
+                f.now + 2
+            )
+            .unwrap()
+            .is_empty(),
             "a revoked device key cannot re-admit itself through membership replay or renewal"
         );
     }
@@ -655,13 +684,20 @@ fn superseded_admin_authority_cannot_issue_new_certificates_via_old_embedded_pro
     .unwrap();
     let public = verifying_key_to_base64(&reader.verifying_key());
     assert!(
-        !allowed_channels_for_recipient(conn, &f.network.public, &public, f.now)
-            .unwrap()
-            .contains("list:list-a")
+        !allowed_channels_for_recipient(
+            conn,
+            &ExchangeSettings::LIST2CART,
+            &f.network.public,
+            &public,
+            f.now
+        )
+        .unwrap()
+        .contains("list:list-a")
     );
     assert!(
         crate::apply::verify_domain_version_auth(
             conn,
+            &ExchangeSettings::LIST2CART,
             &f.network.public,
             &with_grant(f.list(200, "list-a"), &reader, "stale-admin-grant"),
             f.now
@@ -765,9 +801,15 @@ fn revoking_admin_device_key_closes_delegated_read_access_even_with_stale_flags(
     .unwrap();
     let public = verifying_key_to_base64(&reader.verifying_key());
     assert!(
-        allowed_channels_for_recipient(conn, &f.network.public, &public, f.now)
-            .unwrap()
-            .contains("list:list-a")
+        allowed_channels_for_recipient(
+            conn,
+            &ExchangeSettings::LIST2CART,
+            &f.network.public,
+            &public,
+            f.now
+        )
+        .unwrap()
+        .contains("list:list-a")
     );
     store_control_record(
         conn,
@@ -777,9 +819,15 @@ fn revoking_admin_device_key_closes_delegated_read_access_even_with_stale_flags(
     )
     .unwrap();
     assert!(
-        !allowed_channels_for_recipient(conn, &f.network.public, &public, f.now)
-            .unwrap()
-            .contains("list:list-a"),
+        !allowed_channels_for_recipient(
+            conn,
+            &ExchangeSettings::LIST2CART,
+            &f.network.public,
+            &public,
+            f.now
+        )
+        .unwrap()
+        .contains("list:list-a"),
         "revoking administrator device must revoke its issued read grant"
     );
     conn.execute(
@@ -788,9 +836,15 @@ fn revoking_admin_device_key_closes_delegated_read_access_even_with_stale_flags(
     )
     .unwrap();
     assert!(
-        !allowed_channels_for_recipient(conn, &f.network.public, &public, f.now)
-            .unwrap()
-            .contains("list:list-a"),
+        !allowed_channels_for_recipient(
+            conn,
+            &ExchangeSettings::LIST2CART,
+            &f.network.public,
+            &public,
+            f.now
+        )
+        .unwrap()
+        .contains("list:list-a"),
         "old persisted flags must not bypass the issuer revocation"
     );
     let delegated_member = Membership::admit_as(
@@ -809,6 +863,7 @@ fn revoking_admin_device_key_closes_delegated_read_access_even_with_stale_flags(
     assert!(
         allowed_channels_for_recipient(
             conn,
+            &ExchangeSettings::LIST2CART,
             &f.network.public,
             &delegated_member.device_key,
             f.now
@@ -819,6 +874,7 @@ fn revoking_admin_device_key_closes_delegated_read_access_even_with_stale_flags(
     assert!(
         !crate::apply::sender_is_own_principal(
             conn,
+            &ExchangeSettings::LIST2CART,
             &f.network.public,
             &delegated_member.device_key,
             "family-principal",
@@ -925,6 +981,7 @@ fn revoking_delegation_blocks_embedded_old_authority_and_its_issued_grants() {
     assert!(
         allowed_channels_for_recipient(
             conn,
+            &ExchangeSettings::LIST2CART,
             &f.network.public,
             &verifying_key_to_base64(&family.verifying_key()),
             f.now
@@ -1007,9 +1064,15 @@ fn control_write_failure_rolls_back_the_revocation_proof_and_flags() {
         .unwrap();
     assert_eq!(count, 0);
     assert!(
-        allowed_channels_for_recipient(conn, &f.network.public, &public, f.now)
-            .unwrap()
-            .contains("list:list-a")
+        allowed_channels_for_recipient(
+            conn,
+            &ExchangeSettings::LIST2CART,
+            &f.network.public,
+            &public,
+            f.now
+        )
+        .unwrap()
+        .contains("list:list-a")
     );
     let ControlPayload::Revocation(r) = &revoke else {
         unreachable!()
@@ -1040,9 +1103,15 @@ fn control_write_failure_rolls_back_the_revocation_proof_and_flags() {
     conn.execute_batch("DROP TRIGGER fail_acl").unwrap();
     store_control_record(conn, &f.network.public, &revoke, f.now).unwrap();
     assert!(
-        !allowed_channels_for_recipient(conn, &f.network.public, &public, f.now)
-            .unwrap()
-            .contains("list:list-a")
+        !allowed_channels_for_recipient(
+            conn,
+            &ExchangeSettings::LIST2CART,
+            &f.network.public,
+            &public,
+            f.now
+        )
+        .unwrap()
+        .contains("list:list-a")
     );
 }
 
@@ -1095,9 +1164,15 @@ fn unknown_legacy_revocation_stays_fail_closed_during_scope_migration() {
         .unwrap();
     assert_eq!(scope, "legacy_key");
     assert!(
-        allowed_channels_for_recipient(conn, &f.network.public, &public, f.now)
-            .unwrap()
-            .is_empty()
+        allowed_channels_for_recipient(
+            conn,
+            &ExchangeSettings::LIST2CART,
+            &f.network.public,
+            &public,
+            f.now
+        )
+        .unwrap()
+        .is_empty()
     );
 }
 
@@ -1141,7 +1216,14 @@ fn scope_migration_repairs_only_the_grant_scope_and_rolls_back_on_failure() {
         .unwrap();
     crate::migrations::run_migrations(conn).unwrap();
     crate::migrations::run_migrations(conn).unwrap();
-    let allowed = allowed_channels_for_recipient(conn, &f.network.public, &public, f.now).unwrap();
+    let allowed = allowed_channels_for_recipient(
+        conn,
+        &ExchangeSettings::LIST2CART,
+        &f.network.public,
+        &public,
+        f.now,
+    )
+    .unwrap();
     assert!(allowed.contains("list:list-b"));
     assert!(!allowed.contains("list:list-a"));
 }

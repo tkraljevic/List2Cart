@@ -1,8 +1,8 @@
 //! Recipient-scoped proof replay. A filtered control view has no global frontier:
 //! its signed proofs accompany every page and never acknowledge unseen controls.
 use crate::ledger::{
-    DeltaBatch, HoleRecord, Version, compute_delta_paged_filtered, read_version_row,
-    serialized_json_len,
+    DeltaBatch, ExchangeSettings, HoleRecord, Version, compute_delta_paged_filtered,
+    read_version_row, serialized_json_len,
 };
 use crate::models::ControlPayload;
 use ed25519_dalek::VerifyingKey;
@@ -72,6 +72,7 @@ impl Needed {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn page(
     conn: &Connection,
+    settings: &ExchangeSettings,
     network_pub: &VerifyingKey,
     recipient: &str,
     root: &str,
@@ -82,9 +83,25 @@ pub(crate) fn page(
     now_unix: i64,
 ) -> Result<DeltaBatch, String> {
     if !channels.contains("control") {
-        return compute_delta_paged_filtered(conn, frontier, holes, &BTreeSet::new(), budget, None);
+        return compute_delta_paged_filtered(
+            conn,
+            settings,
+            frontier,
+            holes,
+            &BTreeSet::new(),
+            budget,
+            None,
+        );
     }
-    let mut proofs = proofs(conn, network_pub, recipient, root, channels, now_unix)?;
+    let mut proofs = proofs(
+        conn,
+        settings,
+        network_pub,
+        recipient,
+        root,
+        channels,
+        now_unix,
+    )?;
     // Reserve the complete replayed proof set BEFORE domain pagination. One
     // extra comma joins the two version arrays (conservative if data is empty).
     let reserve = serialized_json_len(&proofs)? - 2 + usize::from(!proofs.is_empty());
@@ -97,13 +114,19 @@ pub(crate) fn page(
         .filter(|c| c.as_str() != "control")
         .cloned()
         .collect();
-    let relayable_domain_ids: BTreeSet<String> =
-        crate::apply::relayable_domain_versions(conn, network_pub, &domain_channels, now_unix)?
-            .into_iter()
-            .map(|v| v.version_id)
-            .collect();
+    let relayable_domain_ids: BTreeSet<String> = crate::apply::relayable_domain_versions(
+        conn,
+        settings,
+        network_pub,
+        &domain_channels,
+        now_unix,
+    )?
+    .into_iter()
+    .map(|v| v.version_id)
+    .collect();
     let mut batch = compute_delta_paged_filtered(
         conn,
+        settings,
         frontier,
         holes,
         &domain_channels,
@@ -121,6 +144,7 @@ pub(crate) fn page(
 /// Signed dependency closure shared by replayed delta proofs and durable snapshots.
 pub(crate) fn proofs(
     conn: &Connection,
+    settings: &ExchangeSettings,
     network_pub: &VerifyingKey,
     recipient: &str,
     root: &str,
@@ -132,7 +156,7 @@ pub(crate) fn proofs(
         required_needed.members.insert(recipient.to_owned());
     }
     let relayable_domains =
-        crate::apply::relayable_domain_versions(conn, network_pub, channels, now_unix)?;
+        crate::apply::relayable_domain_versions(conn, settings, network_pub, channels, now_unix)?;
     for v in &relayable_domains {
         if v.author_pub_key != root {
             required_needed.members.insert(v.author_pub_key.clone());
@@ -175,7 +199,7 @@ pub(crate) fn proofs(
         .collect::<Result<Vec<Version>, _>>()
         .map_err(|e| e.to_string())?;
     let relayable_ctrl_ids: BTreeSet<String> =
-        crate::apply::relayable_control_versions(conn, network_pub, now_unix)?
+        crate::apply::relayable_control_versions(conn, settings, network_pub, now_unix)?
             .into_iter()
             .map(|v| v.version_id)
             .collect();

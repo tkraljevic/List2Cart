@@ -50,7 +50,11 @@ pub(crate) fn request(ctx: RecoveryContext<'_>, peer: &str) -> Result<SyncReques
         backfill_revisions: revisions,
         signature: String::new(),
     };
-    request.signature = STANDARD.encode(ctx.key.sign(&request.signed_bytes()?).to_bytes());
+    request.signature = STANDARD.encode(
+        ctx.key
+            .sign(&request.signed_bytes(ctx.settings)?)
+            .to_bytes(),
+    );
     if crate::ledger::serialized_json_len(&request)? > 65536 {
         return Err("Znanje za razmjenu prelazi 64 KiB".into());
     }
@@ -66,6 +70,7 @@ pub(crate) fn reply(
     let channels = recovery::family_scope(&ctx, peer)?;
     let proofs = crate::family::proofs(
         ctx.conn,
+        ctx.settings,
         ctx.network,
         peer,
         &public_key_to_base64(ctx.network.as_bytes()),
@@ -142,8 +147,13 @@ pub(crate) fn reply(
         .filter(|ch| ch.as_str() != "control")
         .cloned()
         .collect();
-    let relayable =
-        crate::apply::relayable_domain_versions(ctx.conn, ctx.network, &domains, ctx.now)?;
+    let relayable = crate::apply::relayable_domain_versions(
+        ctx.conn,
+        ctx.settings,
+        ctx.network,
+        &domains,
+        ctx.now,
+    )?;
     let mut relayable_frontier = BTreeMap::<String, String>::new();
     for v in &relayable {
         let key = crate::ledger::frontier_key(&v.node_id, &v.channel);

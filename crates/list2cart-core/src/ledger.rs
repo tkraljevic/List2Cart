@@ -156,6 +156,34 @@ impl Default for CompactionPolicy {
     }
 }
 
+/// Names the exchange puts into signatures and into the ledger. The application
+/// sets them once; the defaults are List2Cart's, so signed bytes and stored
+/// channels stay as they were.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExchangeSettings {
+    /// Protocol name in signature prefixes and in protected bundles.
+    pub protocol: &'static str,
+    /// Channel that carries control records (authority, membership, revocation).
+    pub control_channel: &'static str,
+}
+
+impl ExchangeSettings {
+    pub const LIST2CART: Self = Self {
+        protocol: "list2cart",
+        control_channel: "control",
+    };
+
+    pub fn is_control(&self, channel: &str) -> bool {
+        channel == self.control_channel
+    }
+}
+
+impl Default for ExchangeSettings {
+    fn default() -> Self {
+        Self::LIST2CART
+    }
+}
+
 pub fn init_ledger_schema(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "
@@ -414,6 +442,7 @@ pub fn record_version(
 #[allow(clippy::too_many_arguments)]
 pub fn record_signed_version(
     conn: &Connection,
+    settings: &ExchangeSettings,
     node_id: &str,
     signing_key: &SigningKey,
     entity: &str,
@@ -426,7 +455,7 @@ pub fn record_signed_version(
     record_version_with_key(
         conn,
         node_id,
-        Some(signing_key),
+        Some((signing_key, settings)),
         entity,
         entity_id,
         archived,
@@ -440,7 +469,7 @@ pub fn record_signed_version(
 fn record_version_with_key(
     conn: &Connection,
     node_id: &str,
-    signing_key: Option<&SigningKey>,
+    signing_key: Option<(&SigningKey, &ExchangeSettings)>,
     entity: &str,
     entity_id: &str,
     archived: bool,
@@ -477,7 +506,7 @@ fn record_version_with_key(
     let created_at = created.to_rfc3339();
     let created_at_unix = created.timestamp();
 
-    let (author_pub_key, signature) = if let Some(sk) = signing_key {
+    let (author_pub_key, signature) = if let Some((sk, settings)) = signing_key {
         let env = SignedVersionEnvelope {
             version_id: version_id.clone(),
             entity: entity.to_owned(),
@@ -494,7 +523,7 @@ fn record_version_with_key(
             payload: payload.to_owned(),
             signature: String::new(),
         }
-        .sign(crate::apply::PROTOCOL_NAME, sk);
+        .sign(settings.protocol, sk);
         (env.author_pub_key, env.signature)
     } else {
         (String::new(), String::new())
@@ -925,6 +954,7 @@ pub(crate) fn read_version_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Vers
 /// that the local node can guarantee), and detects when a peer's frontier predates compaction.
 pub fn compute_delta_paged(
     conn: &Connection,
+    settings: &ExchangeSettings,
     peer_frontier: &BTreeMap<String, String>,
     requested_holes: &[HoleRecord],
     allowed_channels: &BTreeSet<String>,
@@ -932,6 +962,7 @@ pub fn compute_delta_paged(
 ) -> Result<DeltaBatch, String> {
     compute_delta_paged_filtered(
         conn,
+        settings,
         peer_frontier,
         requested_holes,
         allowed_channels,
@@ -942,6 +973,7 @@ pub fn compute_delta_paged(
 
 pub(crate) fn compute_delta_paged_filtered(
     conn: &Connection,
+    settings: &ExchangeSettings,
     peer_frontier: &BTreeMap<String, String>,
     requested_holes: &[HoleRecord],
     allowed_channels: &BTreeSet<String>,
@@ -1099,8 +1131,8 @@ pub(crate) fn compute_delta_paged_filtered(
 
     // Order control versions first, then ascending by version_id
     candidates.sort_by(|a, b| {
-        let a_ctrl = a.channel == "control";
-        let b_ctrl = b.channel == "control";
+        let a_ctrl = settings.is_control(&a.channel);
+        let b_ctrl = settings.is_control(&b.channel);
         b_ctrl
             .cmp(&a_ctrl)
             .then_with(|| a.version_id.cmp(&b.version_id))
@@ -1237,7 +1269,11 @@ pub fn compute_delta(
 /// Preserves current snapshots, tombstones, control proofs, first signed identity
 /// bindings, each author's latest record, pending projections and streams with holes.
 /// The caller runs VACUUM separately, after this transaction has committed.
-pub fn auto_compact(conn: &Connection, policy: CompactionPolicy) -> Result<usize, String> {
+pub fn auto_compact(
+    conn: &Connection,
+    settings: &ExchangeSettings,
+    policy: CompactionPolicy,
+) -> Result<usize, String> {
     if !conn.is_autocommit() {
         return Err("Sazimanje nije dopusteno unutar poslovne transakcije".into());
     }
@@ -1258,7 +1294,7 @@ pub fn auto_compact(conn: &Connection, policy: CompactionPolicy) -> Result<usize
                 WHERE version_id NOT IN (
                     SELECT MAX(version_id) FROM record_versions GROUP BY entity, entity_id
                 )
-                  AND channel != 'control' AND archived = 0
+                  AND channel != ?3 AND archived = 0
                   AND version_id NOT IN (SELECT MIN(version_id) FROM record_versions WHERE signature != '' AND legacy_imported=0 GROUP BY entity,entity_id)
                   AND version_id NOT IN (SELECT MAX(version_id) FROM record_versions GROUP BY entity,entity_id,node_id,channel)
                   AND version_id NOT IN (SELECT version_id FROM pending_projections)
@@ -1282,7 +1318,7 @@ pub fn auto_compact(conn: &Connection, policy: CompactionPolicy) -> Result<usize
             )
             .map_err(|e| format!("Greska pripreme granice sazimanja: {e}"))?;
         let rows = stmt
-            .query_map(params![cutoff, keep_n], |r| {
+            .query_map(params![cutoff, keep_n, settings.control_channel], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -1301,7 +1337,7 @@ pub fn auto_compact(conn: &Connection, policy: CompactionPolicy) -> Result<usize
             WHERE version_id NOT IN (
                 SELECT MAX(version_id) FROM record_versions GROUP BY entity, entity_id
             )
-              AND channel != 'control' AND archived = 0
+              AND channel != ?3 AND archived = 0
               AND version_id NOT IN (SELECT MIN(version_id) FROM record_versions WHERE signature != '' AND legacy_imported=0 GROUP BY entity,entity_id)
               AND version_id NOT IN (SELECT MAX(version_id) FROM record_versions GROUP BY entity,entity_id,node_id,channel)
               AND version_id NOT IN (SELECT version_id FROM pending_projections)
@@ -1321,7 +1357,7 @@ pub fn auto_compact(conn: &Connection, policy: CompactionPolicy) -> Result<usize
                 )
             )
             ",
-            params![cutoff, keep_n],
+            params![cutoff, keep_n, settings.control_channel],
         )
         .map_err(|e| format!("Greska automatskog sazimanja knjige verzija: {e}"))?;
 
@@ -1470,6 +1506,7 @@ mod tests {
 
         let deleted = auto_compact(
             &conn,
+            &ExchangeSettings::default(),
             CompactionPolicy {
                 retention_days: 30,
                 max_versions_per_record: 2,
@@ -1501,5 +1538,74 @@ mod tests {
             .query_row("PRAGMA freelist_count", [], |r| r.get(0))
             .expect("freelist");
         assert_eq!(freelist, 0);
+    }
+
+    fn envelope(v: &Version) -> SignedVersionEnvelope {
+        SignedVersionEnvelope {
+            version_id: v.version_id.clone(),
+            entity: v.entity.clone(),
+            entity_id: v.entity_id.clone(),
+            node_id: v.node_id.clone(),
+            supersedes: v.supersedes.clone(),
+            archived: v.archived,
+            channel: v.channel.clone(),
+            created_at: v.created_at.clone(),
+            created_at_unix: v.created_at_unix,
+            schema_version: v.schema_version,
+            author_pub_key: v.author_pub_key.clone(),
+            grant_ref: v.grant_ref.clone(),
+            payload: v.payload.clone(),
+            signature: String::new(),
+        }
+    }
+
+    #[test]
+    fn default_settings_sign_the_same_version_bytes() {
+        let db = crate::db::Database::open_in_memory().unwrap();
+        let conn = db.test_connection();
+        let key = SigningKey::from_bytes(&[11; 32]);
+        let node = public_key_to_base64(key.verifying_key().as_bytes());
+        let v = record_signed_version(
+            conn,
+            &ExchangeSettings::default(),
+            &node,
+            &key,
+            "stores",
+            "s-1",
+            false,
+            "{}",
+            "private:p",
+            "",
+        )
+        .unwrap();
+        let env = envelope(&v);
+        assert!(
+            env.canonical_signing_bytes("list2cart")
+                .starts_with(b"list2cart-ver-v1|")
+        );
+        // Ed25519 is deterministic: the old literal prefix gives the same signature.
+        assert_eq!(env.clone().sign("list2cart", &key).signature, v.signature);
+
+        let other = ExchangeSettings {
+            protocol: "drugi",
+            control_channel: "control",
+        };
+        let v = record_signed_version(
+            conn,
+            &other,
+            &node,
+            &key,
+            "stores",
+            "s-2",
+            false,
+            "{}",
+            "private:p",
+            "",
+        )
+        .unwrap();
+        let mut env = envelope(&v);
+        env.signature = v.signature.clone();
+        assert!(env.verify_signature("drugi").is_ok());
+        assert!(env.verify_signature("list2cart").is_err());
     }
 }

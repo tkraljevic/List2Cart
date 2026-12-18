@@ -1,6 +1,6 @@
 use super::*;
 use crate::apply::{ApplyContext, apply_remote_versions};
-use crate::ledger::compute_delta;
+use crate::ledger::{ExchangeSettings, compute_delta};
 use std::collections::BTreeMap;
 
 struct TestDir(std::path::PathBuf);
@@ -55,6 +55,7 @@ fn original_author_upgrades_legacy_receipt_manifest_once_on_reopen() {
     payload.as_object_mut().unwrap().remove("item_ids");
     record_signed_version(
         &db.conn,
+        &ExchangeSettings::LIST2CART,
         &db.node_id().unwrap(),
         &db.identity.key,
         "receipts",
@@ -104,6 +105,7 @@ fn interrupted_receipt_transfer_resumes_after_disk_reopen_without_partial_displa
     apply_remote_versions(
         &replica.conn,
         ApplyContext {
+            settings: &ExchangeSettings::LIST2CART,
             network_pub: &source.identity.network_public,
             peer_key: &source.sync_identity().device_public_key,
             recipient_b64: Some(&recipient),
@@ -164,6 +166,7 @@ fn receipt_packages_converge_on_three_replicas_without_exposing_partial_receipts
             apply_remote_versions(
                 &replica.conn,
                 ApplyContext {
+                    settings: &ExchangeSettings::LIST2CART,
                     network_pub: &source.identity.network_public,
                     peer_key: &source.sync_identity().device_public_key,
                     recipient_b64: Some(&replica.sync_identity().device_public_key),
@@ -250,6 +253,7 @@ fn daily_maintenance_preserves_signed_tombstones_and_stale_replica_cannot_revive
     let report = apply_remote_versions(
         &source.conn,
         ApplyContext {
+            settings: &ExchangeSettings::LIST2CART,
             network_pub: &source.identity.network_public,
             peer_key: &replica.sync_identity().device_public_key,
             recipient_b64: Some(&source.sync_identity().device_public_key),
@@ -461,6 +465,7 @@ fn join_for_test(source: &Database) -> Database {
             principal: source.identity.principal.clone(),
             db_path: None,
         },
+        exchange: ExchangeSettings::LIST2CART,
     };
     db.init_schema().unwrap();
     let control = ControlPayload::Membership(membership);
@@ -483,6 +488,7 @@ fn join_for_test(source: &Database) -> Database {
     }
     record_signed_version(
         &source.conn,
+        &ExchangeSettings::LIST2CART,
         &source.sync_identity().network_public_key,
         root,
         "membership",
@@ -495,6 +501,7 @@ fn join_for_test(source: &Database) -> Database {
     .unwrap();
     record_signed_version(
         &source.conn,
+        &ExchangeSettings::LIST2CART,
         &source.sync_identity().network_public_key,
         root,
         "member_role",
@@ -537,6 +544,7 @@ fn transfer(source: &Database, destination: &Database) -> crate::apply::ApplyRep
     apply_remote_versions(
         &destination.conn,
         ApplyContext {
+            settings: &ExchangeSettings::LIST2CART,
             network_pub: &source.identity.network_public,
             peer_key: &source.sync_identity().device_public_key,
             recipient_b64: Some(&recipient),
@@ -591,6 +599,7 @@ fn relay_with_a_lower_local_max_still_sends_an_arrival_below_the_recipients_max(
         apply_remote_versions(
             &db.conn,
             ApplyContext {
+                settings: &ExchangeSettings::LIST2CART,
                 network_pub: &original.identity.network_public,
                 peer_key: &author,
                 recipient_b64: Some(&recipient),
@@ -752,6 +761,7 @@ fn late_older_record_reaches_a_third_device_even_after_a_high_frontier_was_confi
         apply_remote_versions(
             &relay.conn,
             ApplyContext {
+                settings: &ExchangeSettings::LIST2CART,
                 network_pub: &original.identity.network_public,
                 peer_key: &original_key,
                 recipient_b64: Some(&relay_key),
@@ -1968,6 +1978,7 @@ fn archive_restore_and_stale_replay_preserve_tombstones() {
     apply_remote_versions(
         &b.conn,
         ApplyContext {
+            settings: &ExchangeSettings::LIST2CART,
             network_pub: &a.identity.network_public,
             peer_key: "stale",
             recipient_b64: Some(&recipient),
@@ -2080,6 +2091,7 @@ fn reversed_entity_delivery_resolves_store_receipt_item_and_product_price_depend
         apply_remote_versions(
             &b.conn,
             ApplyContext {
+                settings: &ExchangeSettings::LIST2CART,
                 network_pub: &a.identity.network_public,
                 peer_key: &a.sync_identity().device_public_key,
                 recipient_b64: Some(&recipient),
@@ -2404,6 +2416,7 @@ fn legacy_database_is_adopted_once_without_forging_the_historical_author() {
     let report = apply_remote_versions(
         &b.conn,
         ApplyContext {
+            settings: &ExchangeSettings::LIST2CART,
             network_pub: &a.identity.network_public,
             peer_key: &a.sync_identity().device_public_key,
             recipient_b64: Some(&recipient),
@@ -2457,6 +2470,7 @@ fn local_writes_after_a_future_peer_keep_order_time_and_independent_ids() {
         let report = apply_remote_versions(
             &db.conn,
             ApplyContext {
+                settings: &ExchangeSettings::LIST2CART,
                 network_pub: &a.identity.network_public,
                 peer_key: &a.sync_identity().device_public_key,
                 recipient_b64: Some(&recipient),
@@ -2537,6 +2551,7 @@ fn local_shared_list_mutation_requires_write_grant_and_inherits_the_channel() {
     let payload = serde_json::json!({"sync_id":id,"name":"Shared","store_sync_id":null,"store_name":null,"updated_at":Utc::now().to_rfc3339(),"archived":false}).to_string();
     let version = record_signed_version(
         &scratch.conn,
+        &ExchangeSettings::LIST2CART,
         &public.network_public_key,
         db.identity.network_key.as_ref().unwrap(),
         "shopping_lists",
@@ -2550,6 +2565,7 @@ fn local_shared_list_mutation_requires_write_grant_and_inherits_the_channel() {
     let report = apply_remote_versions(
         &db.conn,
         ApplyContext {
+            settings: &ExchangeSettings::LIST2CART,
             network_pub: &network.public,
             peer_key: &public.network_public_key,
             recipient_b64: Some(&public.device_public_key),

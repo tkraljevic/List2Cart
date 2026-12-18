@@ -61,6 +61,7 @@ pub struct SnapshotProgress {
 #[derive(Clone, Copy)]
 pub(crate) struct RecoveryContext<'a> {
     pub conn: &'a Connection,
+    pub settings: &'a crate::ledger::ExchangeSettings,
     pub key: &'a SigningKey,
     pub network: &'a VerifyingKey,
     pub principal: &'a str,
@@ -69,9 +70,15 @@ pub(crate) struct RecoveryContext<'a> {
 
 pub(crate) fn own_peer(ctx: &RecoveryContext<'_>, peer: &str) -> Result<(), String> {
     parse_public_key(peer).map_err(|e| e.to_string())?;
-    if !sender_is_own_principal(ctx.conn, ctx.network, peer, ctx.principal, ctx.now)?
-        || !allowed_channels_for_recipient(ctx.conn, ctx.network, peer, ctx.now)?
-            .contains(&format!("private:{}", ctx.principal))
+    if !sender_is_own_principal(
+        ctx.conn,
+        ctx.settings,
+        ctx.network,
+        peer,
+        ctx.principal,
+        ctx.now,
+    )? || !allowed_channels_for_recipient(ctx.conn, ctx.settings, ctx.network, peer, ctx.now)?
+        .contains(&format!("private:{}", ctx.principal))
     {
         return Err("Snapshot oporavak dopušten je samo vlastitom ovlaštenom uređaju".into());
     }
@@ -151,9 +158,9 @@ pub(crate) fn family_peer(ctx: &RecoveryContext<'_>, peer: &str) -> Result<(), S
     parse_public_key(peer).map_err(|e| e.to_string())?;
     let local = public_key_to_base64(ctx.key.verifying_key().as_bytes());
     if peer == local
-        || !allowed_channels_for_recipient(ctx.conn, ctx.network, peer, ctx.now)?
+        || !allowed_channels_for_recipient(ctx.conn, ctx.settings, ctx.network, peer, ctx.now)?
             .contains("control")
-        || !allowed_channels_for_recipient(ctx.conn, ctx.network, &local, ctx.now)?
+        || !allowed_channels_for_recipient(ctx.conn, ctx.settings, ctx.network, &local, ctx.now)?
             .contains("control")
     {
         return Err("Obiteljski prijenos zahtijeva dva aktivna člana mreže".into());
@@ -168,8 +175,10 @@ pub(crate) fn family_scope(
     family_peer(ctx, peer)?;
     let local = public_key_to_base64(ctx.key.verifying_key().as_bytes());
     let root = public_key_to_base64(ctx.network.as_bytes());
-    let ours = allowed_channels_for_recipient(ctx.conn, ctx.network, &local, ctx.now)?;
-    let theirs = allowed_channels_for_recipient(ctx.conn, ctx.network, peer, ctx.now)?;
+    let ours =
+        allowed_channels_for_recipient(ctx.conn, ctx.settings, ctx.network, &local, ctx.now)?;
+    let theirs =
+        allowed_channels_for_recipient(ctx.conn, ctx.settings, ctx.network, peer, ctx.now)?;
     Ok(if local == root {
         theirs
     } else if peer == root {
@@ -196,7 +205,8 @@ fn family_access(ctx: &RecoveryContext<'_>, manifest: &SnapshotManifest) -> Resu
         if key == &root {
             continue;
         }
-        let allowed = allowed_channels_for_recipient(ctx.conn, ctx.network, key, ctx.now)?;
+        let allowed =
+            allowed_channels_for_recipient(ctx.conn, ctx.settings, ctx.network, key, ctx.now)?;
         if !manifest.channels.is_subset(&allowed) {
             return Err("Član više nema prava na obiteljski snapshot".into());
         }
@@ -217,7 +227,8 @@ fn only_unseen_grants(
         if key == &root {
             continue;
         }
-        let allowed = allowed_channels_for_recipient(ctx.conn, ctx.network, key, ctx.now)?;
+        let allowed =
+            allowed_channels_for_recipient(ctx.conn, ctx.settings, ctx.network, key, ctx.now)?;
         for channel in manifest.channels.difference(&allowed) {
             let Some(list_id) = channel.strip_prefix("list:") else {
                 return Ok(false);
@@ -250,12 +261,13 @@ fn start_inner(
         .map_err(|e| e.to_string())?;
     quota(&tx, "out")?;
     authorize(&ctx, recipient, if family { 2 } else { 1 })?;
-    let mut channels = allowed_channels_for_recipient(&tx, ctx.network, recipient, ctx.now)?;
+    let mut channels =
+        allowed_channels_for_recipient(&tx, ctx.settings, ctx.network, recipient, ctx.now)?;
     if family {
         channels = family_scope(&ctx, recipient)?;
     }
     let relayable_controls = if !family && channels.contains("control") {
-        crate::apply::relayable_control_versions(&tx, ctx.network, ctx.now)?
+        crate::apply::relayable_control_versions(&tx, ctx.settings, ctx.network, ctx.now)?
     } else {
         Vec::new()
     };
@@ -263,8 +275,13 @@ fn start_inner(
         .iter()
         .map(|v| v.node_id.as_str())
         .collect();
-    let relayable_domains =
-        crate::apply::relayable_domain_versions(&tx, ctx.network, &channels, ctx.now)?;
+    let relayable_domains = crate::apply::relayable_domain_versions(
+        &tx,
+        ctx.settings,
+        ctx.network,
+        &channels,
+        ctx.now,
+    )?;
     let relayable_authors: BTreeSet<(&str, &str)> = relayable_domains
         .iter()
         .map(|v| (v.node_id.as_str(), v.channel.as_str()))
@@ -284,6 +301,7 @@ fn start_inner(
         let mut result = if family {
             crate::family::proofs(
                 &tx,
+                ctx.settings,
                 ctx.network,
                 recipient,
                 &public_key_to_base64(ctx.network.as_bytes()),
@@ -443,6 +461,7 @@ fn export_page_in_snapshot(
         family_access(&ctx, &manifest)?;
         let proofs = crate::family::proofs(
             ctx.conn,
+            ctx.settings,
             ctx.network,
             recipient,
             &public_key_to_base64(ctx.network.as_bytes()),
@@ -455,12 +474,13 @@ fn export_page_in_snapshot(
             );
         }
     }
-    let allowed = allowed_channels_for_recipient(ctx.conn, ctx.network, recipient, ctx.now)?;
+    let allowed =
+        allowed_channels_for_recipient(ctx.conn, ctx.settings, ctx.network, recipient, ctx.now)?;
     if !manifest.channels.is_subset(&allowed) {
         return Err("Prava su promijenjena; započnite novi snapshot".into());
     }
     let mut relayable_ids: BTreeSet<String> = if manifest.channels.contains("control") {
-        crate::apply::relayable_control_versions(ctx.conn, ctx.network, ctx.now)?
+        crate::apply::relayable_control_versions(ctx.conn, ctx.settings, ctx.network, ctx.now)?
             .into_iter()
             .map(|v| v.version_id)
             .collect()
@@ -470,6 +490,7 @@ fn export_page_in_snapshot(
     relayable_ids.extend(
         crate::apply::relayable_domain_versions(
             ctx.conn,
+            ctx.settings,
             ctx.network,
             &manifest.channels,
             ctx.now,
@@ -598,8 +619,13 @@ pub(crate) fn import_page(
         // bounded and grants are verified before final admission. An existing
         // transfer cannot continue after locally observed loss of access.
         if let Err(error) = family_access(&ctx, m) {
-            let sender_allowed =
-                allowed_channels_for_recipient(ctx.conn, ctx.network, &sender, ctx.now)?;
+            let sender_allowed = allowed_channels_for_recipient(
+                ctx.conn,
+                ctx.settings,
+                ctx.network,
+                &sender,
+                ctx.now,
+            )?;
             if sender != public_key_to_base64(ctx.network.as_bytes())
                 && !m.channels.is_subset(&sender_allowed)
                 && !only_unseen_grants(&ctx, m)?
@@ -730,6 +756,7 @@ pub(crate) fn import_page(
         let report = apply_remote_versions_in_transaction(
             &tx,
             ApplyContext {
+                settings: ctx.settings,
                 network_pub: ctx.network,
                 peer_key: &sender,
                 recipient_b64: Some(&recipient),
@@ -749,7 +776,8 @@ pub(crate) fn import_page(
         if m.format == 2 {
             family_access(&ctx, m)?;
         }
-        let allowed = allowed_channels_for_recipient(&tx, ctx.network, &recipient, ctx.now)?;
+        let allowed =
+            allowed_channels_for_recipient(&tx, ctx.settings, ctx.network, &recipient, ctx.now)?;
         if !m.channels.is_subset(&allowed) {
             return Err("Primatelj više nema prava na snapshot".into());
         }
