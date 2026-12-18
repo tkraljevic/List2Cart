@@ -15,7 +15,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use syncnet::identity::{parse_public_key, public_key_to_base64};
-use syncnet::trust::{MAX_CLOCK_SKEW_SECS, RevocationScope, SignedVersionEnvelope};
+use syncnet::trust::{MAX_CLOCK_SKEW_SECS, RevocationScope};
 pub use syncnet::wire::bundle_v2::ProtectedBundleV2;
 use uuid::Uuid;
 
@@ -663,24 +663,7 @@ fn verify_control_version_envelope(
     now_unix: i64,
 ) -> Result<ControlPayload, String> {
     validate_version_metadata(v, now_unix)?;
-    let env = SignedVersionEnvelope {
-        version_id: v.version_id.clone(),
-        entity: v.entity.clone(),
-        entity_id: v.entity_id.clone(),
-        node_id: v.node_id.clone(),
-        supersedes: v.supersedes.clone(),
-        archived: v.archived,
-        channel: v.channel.clone(),
-        created_at: v.created_at.clone(),
-        created_at_unix: v.created_at_unix,
-        schema_version: v.schema_version,
-        author_pub_key: v.author_pub_key.clone(),
-        grant_ref: v.grant_ref.clone(),
-        payload: v.payload.clone(),
-        signature: v.signature.clone(),
-    };
-    let signer = env
-        .verify_signature(settings.protocol)
+    let signer = crate::version_auth::verify_version_author(settings.protocol, v)
         .map_err(|e| format!("Neispravan potpis kontrolnog zapisa: {e}"))?;
     let signer_b64 = public_key_to_base64(signer.as_bytes());
     let net_b64 = public_key_to_base64(network_pub.as_bytes());
@@ -719,24 +702,7 @@ pub(crate) fn verify_domain_version_auth(
         return Err("Vrijeme verzije je predaleko u buducnosti".to_owned());
     }
 
-    let env = SignedVersionEnvelope {
-        version_id: v.version_id.clone(),
-        entity: v.entity.clone(),
-        entity_id: v.entity_id.clone(),
-        node_id: v.node_id.clone(),
-        supersedes: v.supersedes.clone(),
-        archived: v.archived,
-        channel: v.channel.clone(),
-        created_at: v.created_at.clone(),
-        created_at_unix: v.created_at_unix,
-        schema_version: v.schema_version,
-        author_pub_key: v.author_pub_key.clone(),
-        grant_ref: v.grant_ref.clone(),
-        payload: v.payload.clone(),
-        signature: v.signature.clone(),
-    };
-    let author_vk = env
-        .verify_signature(settings.protocol)
+    let author_vk = crate::version_auth::verify_version_author(settings.protocol, v)
         .map_err(|e| format!("Neispravan potpis autora verzije: {e}"))?;
     let author_b64 = public_key_to_base64(author_vk.as_bytes());
     let network_b64 = public_key_to_base64(network_pub.as_bytes());
@@ -1951,15 +1917,10 @@ fn load_existing_version(conn: &Connection, vid: &str) -> Result<Option<Version>
     .map_err(|e| format!("Greska provjere postojece verzije: {e}"))
 }
 
+/// A second copy of a stored version is not checked again, so it must match the stored
+/// row in every field; otherwise it is a conflict and is reported, never silently dropped.
 fn versions_identical(a: &Version, b: &Version) -> bool {
-    a.version_id == b.version_id
-        && a.entity == b.entity
-        && a.entity_id == b.entity_id
-        && a.node_id == b.node_id
-        && a.channel == b.channel
-        && a.archived == b.archived
-        && a.payload == b.payload
-        && a.signature == b.signature
+    a == b
 }
 
 fn insert_remote_version_row(conn: &Connection, v: &Version) -> Result<(), String> {
