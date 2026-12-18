@@ -23,6 +23,7 @@ fn export(
         conn,
         ExportRequest {
             settings: &ExchangeSettings::LIST2CART,
+            floors: &crate::db::compaction_floors(conn)?,
             local_node_id: "isolated relay",
             sender_sk: &f.root,
             network_pub: &f.network.public,
@@ -212,6 +213,7 @@ fn automatic_family_grant_expiry_replaces_partial_data_with_control_only_snapsho
     .unwrap();
     let page = crate::exchange::reply(
         recovery_ctx(&f, source.test_connection(), &f.root),
+        &crate::db::compaction_floors(source.test_connection()).unwrap(),
         &request,
         5000,
     )
@@ -302,8 +304,13 @@ fn finish_automatic_family(
         .unwrap();
         assert_eq!(request.format, 3);
         assert!(request.frontier.keys().all(|k| k.ends_with("|list:list-a")));
-        let page =
-            crate::exchange::reply(recovery_ctx(f, source, &f.root), &request, 5000).unwrap();
+        let page = crate::exchange::reply(
+            recovery_ctx(f, source, &f.root),
+            &crate::db::compaction_floors(source).unwrap(),
+            &request,
+            5000,
+        )
+        .unwrap();
         match crate::exchange::receive(recovery_ctx(f, destination, reader), &page).unwrap() {
             crate::exchange::SyncReceiveOutcome::Snapshot { progress } => {
                 if progress.complete {
@@ -388,12 +395,14 @@ fn automatic_family_resumes_lost_reply_confirms_cleanup_and_returns_idle() {
     .unwrap();
     let lost = crate::exchange::reply(
         recovery_ctx(&f, source.test_connection(), &f.root),
+        &crate::db::compaction_floors(source.test_connection()).unwrap(),
         &first,
         5000,
     )
     .unwrap();
     let retry = crate::exchange::reply(
         recovery_ctx(&f, source.test_connection(), &f.root),
+        &crate::db::compaction_floors(source.test_connection()).unwrap(),
         &first,
         5000,
     )
@@ -438,6 +447,7 @@ fn automatic_family_resumes_lost_reply_confirms_cleanup_and_returns_idle() {
     assert!(
         crate::exchange::reply(
             recovery_ctx(&f, source.test_connection(), &f.root),
+            &crate::db::compaction_floors(source.test_connection()).unwrap(),
             &forged,
             5000
         )
@@ -448,6 +458,7 @@ fn automatic_family_resumes_lost_reply_confirms_cleanup_and_returns_idle() {
     assert!(
         crate::exchange::reply(
             recovery_ctx(&f, source.test_connection(), &f.root),
+            &crate::db::compaction_floors(source.test_connection()).unwrap(),
             &request,
             5000
         )
@@ -472,6 +483,7 @@ fn automatic_family_resumes_lost_reply_confirms_cleanup_and_returns_idle() {
     for _ in 0..2 {
         let page = crate::exchange::reply(
             recovery_ctx(&f, source.test_connection(), &f.root),
+            &crate::db::compaction_floors(source.test_connection()).unwrap(),
             &request,
             5000,
         )
@@ -528,6 +540,7 @@ fn automatic_family_replaces_obsolete_proofs_and_delivers_regrant_after_revoke()
     .unwrap();
     let first = crate::exchange::reply(
         recovery_ctx(&f, source.test_connection(), &f.root),
+        &crate::db::compaction_floors(source.test_connection()).unwrap(),
         &req,
         5000,
     )

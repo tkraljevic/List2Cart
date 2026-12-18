@@ -189,6 +189,7 @@ fn historical_membership_uses_latest_issuance_without_privilege_fallback() {
             retention_days: 1,
             max_versions_per_record: 1,
         },
+        crate::db::raise_compaction_floor,
     )
     .unwrap();
     assert_eq!(

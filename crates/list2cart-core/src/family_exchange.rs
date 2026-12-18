@@ -63,6 +63,7 @@ pub(crate) fn request(ctx: RecoveryContext<'_>, peer: &str) -> Result<SyncReques
 
 pub(crate) fn reply(
     ctx: RecoveryContext<'_>,
+    floors: &crate::ledger::CompactionFloors,
     request: &SyncRequest,
     budget: usize,
 ) -> Result<ProtectedBundleV2, String> {
@@ -171,6 +172,7 @@ pub(crate) fn reply(
         || newer
         || !crate::ledger::recovery_keys_filtered(
             ctx.conn,
+            floors,
             &request.frontier,
             &request.holes,
             &domains,

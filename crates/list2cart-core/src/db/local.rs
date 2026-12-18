@@ -470,6 +470,7 @@ impl Database {
             &self.conn,
             crate::apply::ExportRequest {
                 settings: &self.exchange,
+                floors: &super::compaction_floors(&self.conn)?,
                 local_node_id: &self.node_id()?,
                 sender_sk: &self.identity.key,
                 network_pub: &self.identity.network_public,
@@ -520,7 +521,8 @@ impl Database {
         request: &crate::exchange::SyncRequest,
         max_bytes: usize,
     ) -> Result<syncnet::wire::bundle_v2::ProtectedBundleV2, String> {
-        crate::exchange::reply(self.recovery_context(), request, max_bytes)
+        let floors = super::compaction_floors(&self.conn)?;
+        crate::exchange::reply(self.recovery_context(), &floors, request, max_bytes)
     }
 
     pub fn import_sync_page(

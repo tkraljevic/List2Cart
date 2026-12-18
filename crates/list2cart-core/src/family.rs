@@ -1,8 +1,8 @@
 //! Recipient-scoped proof replay. A filtered control view has no global frontier:
 //! its signed proofs accompany every page and never acknowledge unseen controls.
 use crate::ledger::{
-    DeltaBatch, ExchangeSettings, HoleRecord, Version, compute_delta_paged_filtered,
-    read_version_row, serialized_json_len,
+    CompactionFloors, DeltaBatch, ExchangeSettings, HoleRecord, Version,
+    compute_delta_paged_filtered, read_version_row, serialized_json_len,
 };
 use crate::models::{AppControl, ControlPayload};
 use ed25519_dalek::VerifyingKey;
@@ -73,6 +73,7 @@ impl Needed {
 pub(crate) fn page(
     conn: &Connection,
     settings: &ExchangeSettings,
+    floors: &CompactionFloors,
     network_pub: &VerifyingKey,
     recipient: &str,
     root: &str,
@@ -86,6 +87,7 @@ pub(crate) fn page(
         return compute_delta_paged_filtered(
             conn,
             settings,
+            floors,
             frontier,
             holes,
             &BTreeSet::new(),
@@ -127,6 +129,7 @@ pub(crate) fn page(
     let mut batch = compute_delta_paged_filtered(
         conn,
         settings,
+        floors,
         frontier,
         holes,
         &domain_channels,

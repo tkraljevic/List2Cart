@@ -156,6 +156,11 @@ impl Default for CompactionPolicy {
     }
 }
 
+/// Recovery floor per stream (`frontier_key`): the newest version that
+/// compaction removed from it. A peer below the floor needs a snapshot. The
+/// application keeps the floors and hands them to the ledger.
+pub type CompactionFloors = BTreeMap<String, String>;
+
 /// Names the exchange puts into signatures and into the ledger. The application
 /// sets them once; the defaults are List2Cart's, so signed bytes and stored
 /// channels stay as they were.
@@ -184,38 +189,10 @@ impl Default for ExchangeSettings {
     }
 }
 
+/// Base ledger tables. The whole exchange schema is in `exchange_schema`;
+/// `network_members` belongs to the application.
 pub fn init_ledger_schema(conn: &Connection) -> Result<(), String> {
-    conn.execute_batch(
-        "
-        CREATE TABLE IF NOT EXISTS record_versions (
-            version_id TEXT PRIMARY KEY,
-            entity TEXT NOT NULL,
-            entity_id TEXT NOT NULL,
-            node_id TEXT NOT NULL,
-            supersedes TEXT NOT NULL DEFAULT '',
-            archived INTEGER NOT NULL DEFAULT 0,
-            payload TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            schema_version INTEGER NOT NULL DEFAULT 1,
-            channel TEXT NOT NULL DEFAULT ''
-        );
-        CREATE INDEX IF NOT EXISTS idx_versions_entity
-            ON record_versions(entity, entity_id, version_id);
-        CREATE INDEX IF NOT EXISTS idx_versions_node
-            ON record_versions(node_id, channel, version_id);
-
-        CREATE TABLE IF NOT EXISTS network_members (
-            peer_id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            role TEXT NOT NULL,
-            sas_code TEXT NOT NULL,
-            channels TEXT NOT NULL,
-            shared_lists TEXT NOT NULL DEFAULT '*',
-            added_at TEXT NOT NULL
-        );
-        ",
-    )
-    .map_err(|e| format!("Greska inicijalizacije knjige verzija: {e}"))
+    crate::exchange_schema::migrate_exchange_schema(conn, 1)
 }
 
 /// Generira 6-znamenkasti goCOP SAS kod za potvrdu uparivanja (npr. "482-915").
@@ -841,32 +818,15 @@ pub fn update_peer_ack(
     Ok(())
 }
 
-fn load_compaction_floors(conn: &Connection) -> Result<BTreeMap<String, String>, String> {
-    let mut stmt = conn
-        .prepare("SELECT key, value FROM settings WHERE key LIKE 'compaction_floor:%'")
-        .map_err(|e| format!("Greska citanja granice sazimanja: {e}"))?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .map_err(|e| format!("Greska mapiranja granice sazimanja: {e}"))?;
-    let mut out = BTreeMap::new();
-    for r in rows {
-        let (k, v) = r.map_err(|e| format!("Greska retka granice sazimanja: {e}"))?;
-        if let Some(fkey) = k.strip_prefix("compaction_floor:") {
-            out.insert(fkey.to_owned(), v);
-        }
-    }
-    Ok(out)
-}
-
 /// Shared decision for ordinary deltas and the automatic recovery dispatcher.
 pub(crate) fn recovery_keys_filtered(
     conn: &Connection,
+    floors: &CompactionFloors,
     peer_frontier: &BTreeMap<String, String>,
     requested_holes: &[HoleRecord],
     allowed_channels: &BTreeSet<String>,
     relayable_ids: Option<&BTreeSet<String>>,
 ) -> Result<Vec<String>, String> {
-    let floors = load_compaction_floors(conn)?;
     let relayable_max = if let Some(ids) = relayable_ids {
         let mut map = BTreeMap::<String, String>::new();
         let mut stmt = conn
@@ -899,18 +859,18 @@ pub(crate) fn recovery_keys_filtered(
         None
     };
     Ok(floors
-        .into_iter()
+        .iter()
         .filter_map(|(key, floor)| {
-            let (author, channel) = split_frontier_key(&key);
+            let (author, channel) = split_frontier_key(key);
             if !allowed_channels.contains(channel) {
                 return None;
             }
             if let Some(ref max_map) = relayable_max
-                && !max_map.contains_key(&key)
+                && !max_map.contains_key(key)
             {
                 return None;
             }
-            let mut from = peer_frontier.get(&key).map(String::as_str).unwrap_or("");
+            let mut from = peer_frontier.get(key).map(String::as_str).unwrap_or("");
             for hole in requested_holes {
                 if hole.author_node_id == author
                     && hole.channel == channel
@@ -922,10 +882,10 @@ pub(crate) fn recovery_keys_filtered(
             }
             let effective_floor = relayable_max
                 .as_ref()
-                .and_then(|m| m.get(&key))
+                .and_then(|m| m.get(key))
                 .map(|max_id| floor.as_str().min(max_id.as_str()))
                 .unwrap_or(floor.as_str());
-            (from < effective_floor).then_some(key)
+            (from < effective_floor).then(|| key.clone())
         })
         .collect())
 }
@@ -955,6 +915,7 @@ pub(crate) fn read_version_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Vers
 pub fn compute_delta_paged(
     conn: &Connection,
     settings: &ExchangeSettings,
+    floors: &CompactionFloors,
     peer_frontier: &BTreeMap<String, String>,
     requested_holes: &[HoleRecord],
     allowed_channels: &BTreeSet<String>,
@@ -963,6 +924,7 @@ pub fn compute_delta_paged(
     compute_delta_paged_filtered(
         conn,
         settings,
+        floors,
         peer_frontier,
         requested_holes,
         allowed_channels,
@@ -971,9 +933,11 @@ pub fn compute_delta_paged(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_delta_paged_filtered(
     conn: &Connection,
     settings: &ExchangeSettings,
+    floors: &CompactionFloors,
     peer_frontier: &BTreeMap<String, String>,
     requested_holes: &[HoleRecord],
     allowed_channels: &BTreeSet<String>,
@@ -1050,6 +1014,7 @@ pub(crate) fn compute_delta_paged_filtered(
 
     let snapshot_reset_keys = recovery_keys_filtered(
         conn,
+        floors,
         peer_frontier,
         requested_holes,
         allowed_channels,
@@ -1268,11 +1233,14 @@ pub fn compute_delta(
 /// Prunes redundant intermediate versions and records recovery floors atomically.
 /// Preserves current snapshots, tombstones, control proofs, first signed identity
 /// bindings, each author's latest record, pending projections and streams with holes.
+/// `raise_floor(conn, stream, version_id)` stores a floor in the application's
+/// storage, inside the compaction transaction; it must never lower a floor.
 /// The caller runs VACUUM separately, after this transaction has committed.
 pub fn auto_compact(
     conn: &Connection,
     settings: &ExchangeSettings,
     policy: CompactionPolicy,
+    mut raise_floor: impl FnMut(&Connection, &str, &str) -> Result<(), String>,
 ) -> Result<usize, String> {
     if !conn.is_autocommit() {
         return Err("Sazimanje nije dopusteno unutar poslovne transakcije".into());
@@ -1362,13 +1330,7 @@ pub fn auto_compact(
         .map_err(|e| format!("Greska automatskog sazimanja knjige verzija: {e}"))?;
 
     for (node, ch, max_deleted_vid) in deleted_floors {
-        let fkey = format!("compaction_floor:{}", frontier_key(&node, &ch));
-        conn.execute(
-            "INSERT INTO settings (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = CASE WHEN excluded.value > settings.value THEN excluded.value ELSE settings.value END",
-            params![fkey, max_deleted_vid],
-        )
-        .map_err(|e| format!("Greska zapisa granice sazimanja: {e}"))?;
+        raise_floor(conn, &frontier_key(&node, &ch), &max_deleted_vid)?;
     }
 
     tx.commit()
@@ -1511,6 +1473,7 @@ mod tests {
                 retention_days: 30,
                 max_versions_per_record: 2,
             },
+            crate::db::raise_compaction_floor,
         )
         .expect("compact");
         assert!(deleted >= 4);

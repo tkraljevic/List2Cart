@@ -11,6 +11,7 @@ mod control_acl;
 pub mod db;
 pub mod excel;
 pub mod exchange;
+mod exchange_schema;
 mod family;
 mod family_exchange;
 pub mod lan_service;
