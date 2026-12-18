@@ -1233,40 +1233,6 @@ pub fn compute_delta(
     Ok(out)
 }
 
-/// Idempotently inserts incoming versions from another device into `record_versions`.
-pub fn ingest_remote_versions(conn: &Connection, versions: &[Version]) -> Result<usize, String> {
-    let mut inserted = 0usize;
-    let now = Utc::now().to_rfc3339();
-    for v in versions {
-        let rows = conn
-            .execute(
-                "INSERT OR IGNORE INTO record_versions
-                 (version_id, entity, entity_id, node_id, supersedes, archived, payload, created_at, schema_version, channel, author_pub_key, grant_ref, signature, created_at_unix, applied_at, legacy_imported)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0)",
-                params![
-                    v.version_id,
-                    v.entity,
-                    v.entity_id,
-                    v.node_id,
-                    v.supersedes,
-                    i32::from(v.archived),
-                    v.payload,
-                    v.created_at,
-                    v.schema_version,
-                    v.channel,
-                    v.author_pub_key,
-                    v.grant_ref,
-                    v.signature,
-                    v.created_at_unix,
-                    now,
-                ],
-            )
-            .map_err(|e| format!("Greska unosa udaljene verzije: {e}"))?;
-        inserted += rows;
-    }
-    Ok(inserted)
-}
-
 /// Prunes redundant intermediate versions and records recovery floors atomically.
 /// Preserves current snapshots, tombstones, control proofs, first signed identity
 /// bindings, each author's latest record, pending projections and streams with holes.
