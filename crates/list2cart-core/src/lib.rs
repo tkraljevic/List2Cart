@@ -7,6 +7,7 @@ pub mod backfill;
 pub mod calc;
 pub mod content;
 pub mod control;
+mod control_acl;
 pub mod db;
 pub mod excel;
 pub mod exchange;
