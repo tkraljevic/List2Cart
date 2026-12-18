@@ -4,7 +4,7 @@ use crate::ledger::{
     DeltaBatch, ExchangeSettings, HoleRecord, Version, compute_delta_paged_filtered,
     read_version_row, serialized_json_len,
 };
-use crate::models::ControlPayload;
+use crate::models::{AppControl, ControlPayload};
 use ed25519_dalek::VerifyingKey;
 use rusqlite::Connection;
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,9 +25,9 @@ impl Needed {
     ) -> bool {
         match ctrl {
             ControlPayload::Membership(m) => self.members.contains(&m.device_key),
-            ControlPayload::MemberRole(r) => self.members.contains(&r.device_key),
+            ControlPayload::App(AppControl::MemberRole(r)) => self.members.contains(&r.device_key),
             ControlPayload::Ovlast(o) => self.admins.contains(&o.device_key),
-            ControlPayload::ListGrant(g) => {
+            ControlPayload::App(AppControl::ListGrant(g)) => {
                 g.recipient_pub_key == recipient
                     || (self.grants.contains(&g.grant_id)
                         && channels.contains(&format!("list:{}", g.list_sync_id)))
@@ -50,8 +50,8 @@ impl Needed {
     fn extend(&mut self, ctrl: &ControlPayload, root: &str) {
         let admin = match ctrl {
             ControlPayload::Membership(m) => m.admitter.as_ref(),
-            ControlPayload::MemberRole(r) => r.admitter.as_ref(),
-            ControlPayload::ListGrant(g) => {
+            ControlPayload::App(AppControl::MemberRole(r)) => r.admitter.as_ref(),
+            ControlPayload::App(AppControl::ListGrant(g)) => {
                 self.grants.insert(g.grant_id.clone());
                 g.admitter.as_ref()
             }
@@ -301,7 +301,7 @@ pub(crate) fn proofs(
             ControlPayload::Ovlast(o) => {
                 admins.insert(o.device_key.clone());
             }
-            ControlPayload::ListGrant(g) => {
+            ControlPayload::App(AppControl::ListGrant(g)) => {
                 grants.insert(g.grant_id.clone());
             }
             _ => {}

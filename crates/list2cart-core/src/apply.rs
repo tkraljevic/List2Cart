@@ -5,9 +5,9 @@ use crate::ledger::{
     get_confirmed_frontier, narrow_holes, record_hole, record_rejected_range, update_peer_ack,
 };
 use crate::models::{
-    ControlPayload, PlannedItemSyncPayload, PriceHistorySyncPayload, ProductSyncPayload,
-    ReceiptItemSyncPayload, ReceiptSyncPayload, ShoppingListSyncPayload, StoreSyncPayload,
-    millis_to_qty,
+    AppControl, ControlPayload, PlannedItemSyncPayload, PriceHistorySyncPayload,
+    ProductSyncPayload, ReceiptItemSyncPayload, ReceiptSyncPayload, ShoppingListSyncPayload,
+    StoreSyncPayload, millis_to_qty,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -164,7 +164,7 @@ fn store_control_record_inner(
             )
             .map_err(|e| format!("Greska upisa clanstva: {e}"))?;
         }
-        ControlPayload::MemberRole(r) => {
+        ControlPayload::App(AppControl::MemberRole(r)) => {
             if r.issued_at > now_unix {
                 return Err("Uloga članstva još nije važeća".into());
             }
@@ -209,7 +209,7 @@ fn store_control_record_inner(
             )
             .map_err(|e| format!("Greska upisa uloge clanstva: {e}"))?;
         }
-        ControlPayload::ListGrant(g) => {
+        ControlPayload::App(AppControl::ListGrant(g)) => {
             if g.issued_at > now_unix {
                 return Err("Grant još nije važeći".into());
             }
@@ -365,7 +365,7 @@ pub(crate) fn control_payload_is_relayable(
                 },
             )?;
         }
-        ControlPayload::MemberRole(r) => {
+        ControlPayload::App(AppControl::MemberRole(r)) => {
             if r.issued_at > now_unix {
                 return Err("Uloga članstva još nije važeća".into());
             }
@@ -387,7 +387,7 @@ pub(crate) fn control_payload_is_relayable(
                 },
             )?;
         }
-        ControlPayload::ListGrant(g) => {
+        ControlPayload::App(AppControl::ListGrant(g)) => {
             if g.issued_at > now_unix {
                 return Err("Grant još nije važeći".into());
             }
@@ -494,7 +494,7 @@ pub(crate) fn relayable_control_versions(
         if let Ok(ctrl) = control_version_is_relayable(conn, settings, network_pub, &v, now_unix) {
             let raw = serde_json::to_string(&ctrl).map_err(|e| e.to_string())?;
             let immutable_id = match &ctrl {
-                ControlPayload::ListGrant(g) => Some(g.grant_id.clone()),
+                ControlPayload::App(AppControl::ListGrant(g)) => Some(g.grant_id.clone()),
                 ControlPayload::Revocation(r) => Some(r.id.clone()),
                 _ => None,
             };
@@ -534,7 +534,7 @@ pub(crate) fn relayable_domain_versions(
                 ControlPayload::Membership(m) => {
                     relayable_members.insert(m.device_key);
                 }
-                ControlPayload::ListGrant(g) => {
+                ControlPayload::App(AppControl::ListGrant(g)) => {
                     relayable_grants.insert(g.grant_id);
                 }
                 _ => {}
@@ -794,7 +794,7 @@ pub(crate) fn verify_domain_version_auth(
         let Some(raw) = raw else {
             return Err("Autor nema write ovlast za ovaj popis".into());
         };
-        let ControlPayload::ListGrant(grant) =
+        let ControlPayload::App(AppControl::ListGrant(grant)) =
             serde_json::from_str(&raw).map_err(|e| format!("Neispravan dokaz granta: {e}"))?
         else {
             return Err("Neispravan tip write ovlasti".into());
@@ -2080,7 +2080,7 @@ pub fn allowed_channels_for_recipient(
         .map_err(|e| format!("Greska mapiranja grantova primatelja: {e}"))?;
     for list_id in g_rows {
         let (lid, raw) = list_id.map_err(|e| format!("Greska retka granta: {e}"))?;
-        let ControlPayload::ListGrant(grant) =
+        let ControlPayload::App(AppControl::ListGrant(grant)) =
             serde_json::from_str(&raw).map_err(|e| format!("Neispravan dokaz granta: {e}"))?
         else {
             return Err("Neispravan tip dokaza granta".into());

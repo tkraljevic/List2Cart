@@ -1334,7 +1334,7 @@ fn family_delegation_proof_precedes_envelopes_even_with_later_wrapper_uuid() {
                     &f,
                     4,
                     "writer-grant",
-                    &ControlPayload::ListGrant(permission),
+                    &ControlPayload::App(AppControl::ListGrant(permission)),
                     &admin,
                 ),
                 with_grant(f.list(40, "list-a"), &writer, "grant-a"),

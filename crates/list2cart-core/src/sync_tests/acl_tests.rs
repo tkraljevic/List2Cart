@@ -21,7 +21,7 @@ pub(super) fn member(f: &Fixture, key: &SigningKey, issued: i64) -> ControlPaylo
     )
 }
 pub(super) fn member_role(f: &Fixture, key: &SigningKey, issued: i64) -> ControlPayload {
-    ControlPayload::MemberRole(
+    ControlPayload::App(AppControl::MemberRole(
         issue_member_role(
             &f.network,
             "family",
@@ -35,7 +35,7 @@ pub(super) fn member_role(f: &Fixture, key: &SigningKey, issued: i64) -> Control
             },
         )
         .unwrap(),
-    )
+    ))
 }
 pub(super) fn grant(
     f: &Fixture,
@@ -44,7 +44,7 @@ pub(super) fn grant(
     list: &str,
     permission: ListPermission,
 ) -> ControlPayload {
-    ControlPayload::ListGrant(
+    ControlPayload::App(AppControl::ListGrant(
         issue_list_grant(
             &f.network,
             id,
@@ -58,7 +58,7 @@ pub(super) fn grant(
             },
         )
         .unwrap(),
-    )
+    ))
 }
 pub(super) fn revocation(
     f: &Fixture,
@@ -129,7 +129,7 @@ fn historical_membership_uses_latest_issuance_without_privilege_fallback() {
     let key = SigningKey::from_bytes(&[94; 32]);
     let public = verifying_key_to_base64(&key.verifying_key());
     let make_member = |role, issued, lifetime| {
-        ControlPayload::MemberRole(
+        ControlPayload::App(AppControl::MemberRole(
             issue_member_role(
                 &f.network,
                 "family",
@@ -143,7 +143,7 @@ fn historical_membership_uses_latest_issuance_without_privilege_fallback() {
                 },
             )
             .unwrap(),
-        )
+        ))
     };
     let owner = make_member(MemberRole::OwnDevice, old.now - 10, 1000);
     let downgrade = make_member(MemberRole::FamilyMember, old.now + 10, 20);
@@ -220,7 +220,7 @@ fn expired_history_validates_old_writes_without_restoring_current_access() {
             )
             .unwrap(),
     );
-    let role_rec = ControlPayload::MemberRole(
+    let role_rec = ControlPayload::App(AppControl::MemberRole(
         issue_member_role(
             &old.network,
             "family",
@@ -234,8 +234,8 @@ fn expired_history_validates_old_writes_without_restoring_current_access() {
             },
         )
         .unwrap(),
-    );
-    let permission = ControlPayload::ListGrant(
+    ));
+    let permission = ControlPayload::App(AppControl::ListGrant(
         issue_list_grant(
             &old.network,
             "grant-a",
@@ -249,7 +249,7 @@ fn expired_history_validates_old_writes_without_restoring_current_access() {
             },
         )
         .unwrap(),
-    );
+    ));
     store_control_record(conn, &f.network.public, &role_rec, f.now).unwrap();
     let renewal = member(&f, &key, f.now - 10);
     // Newer effective membership is deliberately admitted before the old proof.
@@ -362,7 +362,7 @@ fn expired_delegation_proves_historical_control_but_not_new_issuance() {
                     &old,
                     3,
                     "grant-a",
-                    &ControlPayload::ListGrant(permission.clone()),
+                    &ControlPayload::App(AppControl::ListGrant(permission.clone())),
                     &admin,
                 ),
                 with_grant(old.list(4, "list-a"), &key, "grant-a"),
@@ -379,7 +379,7 @@ fn expired_delegation_proves_historical_control_but_not_new_issuance() {
         store_control_record(
             conn,
             &f.network.public,
-            &ControlPayload::ListGrant(permission),
+            &ControlPayload::App(AppControl::ListGrant(permission)),
             f.now
         )
         .is_err()
@@ -423,7 +423,7 @@ fn stable_control_ids_cannot_rebind_or_replay_old_memberships() {
         )
         .unwrap();
     assert_eq!(issued, f.now - 10);
-    let rebound = ControlPayload::MemberRole(
+    let rebound = ControlPayload::App(AppControl::MemberRole(
         issue_member_role(
             &f.network,
             "family",
@@ -437,7 +437,7 @@ fn stable_control_ids_cannot_rebind_or_replay_old_memberships() {
             },
         )
         .unwrap(),
-    );
+    ));
     assert!(store_control_record(conn, &f.network.public, &rebound, f.now).is_err());
     let first = grant(&f, &key, "stable-grant", "list-a", ListPermission::Read);
     store_control_record(conn, &f.network.public, &first, f.now).unwrap();
@@ -671,7 +671,7 @@ fn superseded_admin_authority_cannot_issue_new_certificates_via_old_embedded_pro
     store_control_record(
         conn,
         &f.network.public,
-        &ControlPayload::ListGrant(permission.clone()),
+        &ControlPayload::App(AppControl::ListGrant(permission.clone())),
         f.now,
     )
     .unwrap();
@@ -708,7 +708,7 @@ fn superseded_admin_authority_cannot_issue_new_certificates_via_old_embedded_pro
         store_control_record(
             conn,
             &f.network.public,
-            &ControlPayload::ListGrant(permission),
+            &ControlPayload::App(AppControl::ListGrant(permission)),
             f.now
         )
         .is_err(),
@@ -795,7 +795,7 @@ fn revoking_admin_device_key_closes_delegated_read_access_even_with_stale_flags(
     store_control_record(
         conn,
         &f.network.public,
-        &ControlPayload::ListGrant(delegated),
+        &ControlPayload::App(AppControl::ListGrant(delegated)),
         f.now,
     )
     .unwrap();
@@ -936,7 +936,7 @@ fn revoking_delegation_blocks_embedded_old_authority_and_its_issued_grants() {
     store_control_record(
         conn,
         &f.network.public,
-        &ControlPayload::MemberRole(delegated_role),
+        &ControlPayload::App(AppControl::MemberRole(delegated_role)),
         f.now,
     )
     .unwrap();
@@ -954,7 +954,7 @@ fn revoking_delegation_blocks_embedded_old_authority_and_its_issued_grants() {
             admitter: Some(authority.clone()),
         };
         g.signature = STANDARD.encode(admin.sign(&g.signed_bytes()).to_bytes());
-        ControlPayload::ListGrant(g)
+        ControlPayload::App(AppControl::ListGrant(g))
     };
     let issued = make_grant("delegated-grant");
     store_control_record(conn, &f.network.public, &issued, f.now).unwrap();
@@ -1328,7 +1328,7 @@ fn zero_expiry_means_no_expiry_only_where_the_signer_may_grant_it() {
         store_control_record(
             conn,
             &f.network.public,
-            &ControlPayload::MemberRole(role),
+            &ControlPayload::App(AppControl::MemberRole(role)),
             f.now
         )
         .is_err()
