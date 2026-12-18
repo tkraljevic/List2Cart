@@ -1,7 +1,7 @@
 use crate::acl_types::{ListPermission, MemberRole, issue_list_grant, issue_member_role};
 use crate::apply::{ApplyContext, PROTOCOL_NAME, apply_remote_versions, store_control_record};
 use crate::db::Database;
-use crate::ledger::Version;
+use crate::ledger::{ExchangeSettings, Version};
 use crate::models::{ControlPayload, PlannedItemSyncPayload, ShoppingListSyncPayload, Unit};
 use chrono::Utc;
 use ed25519_dalek::SigningKey;
@@ -141,6 +141,7 @@ impl Fixture {
         apply_remote_versions(
             conn,
             ApplyContext {
+                settings: &ExchangeSettings::LIST2CART,
                 network_pub: &self.network.public,
                 peer_key: &key,
                 recipient_b64: Some(&key),
@@ -251,8 +252,14 @@ fn revoking_one_list_grant_keeps_other_lists_and_membership_active() {
         f.now,
     )
     .unwrap();
-    let allowed =
-        allowed_channels_for_recipient(conn, &f.network.public, &family_pub, f.now).unwrap();
+    let allowed = allowed_channels_for_recipient(
+        conn,
+        &ExchangeSettings::LIST2CART,
+        &f.network.public,
+        &family_pub,
+        f.now,
+    )
+    .unwrap();
     assert!(
         allowed.contains("list:list-b"),
         "revoking list-a must not revoke list-b"
@@ -271,18 +278,104 @@ fn revoking_one_list_grant_keeps_other_lists_and_membership_active() {
     assert!(f.apply(conn, &[valid]).unwrap().rejected.is_empty());
     store_control_record(conn, &f.network.public, &a, f.now).unwrap();
     assert!(
-        !allowed_channels_for_recipient(conn, &f.network.public, &family_pub, f.now)
-            .unwrap()
-            .contains("list:list-a"),
+        !allowed_channels_for_recipient(
+            conn,
+            &ExchangeSettings::LIST2CART,
+            &f.network.public,
+            &family_pub,
+            f.now
+        )
+        .unwrap()
+        .contains("list:list-a"),
         "replaying a revoked grant must not restore it"
     );
     let renewed = ControlPayload::ListGrant(grant("new-grant-a", "list-a"));
     store_control_record(conn, &f.network.public, &renewed, f.now).unwrap();
     assert!(
-        allowed_channels_for_recipient(conn, &f.network.public, &family_pub, f.now)
-            .unwrap()
-            .contains("list:list-a")
+        allowed_channels_for_recipient(
+            conn,
+            &ExchangeSettings::LIST2CART,
+            &f.network.public,
+            &family_pub,
+            f.now
+        )
+        .unwrap()
+        .contains("list:list-a")
     );
+}
+
+#[test]
+fn another_control_channel_name_carries_control_records() {
+    use crate::apply::{allowed_channels_for_recipient, relayable_control_versions};
+    use crate::ledger::compute_delta_paged;
+    let settings = ExchangeSettings {
+        protocol: "list2cart",
+        control_channel: "kontrola",
+    };
+    let db = Database::open_in_memory().unwrap();
+    let conn = db.test_connection();
+    let f = Fixture::new();
+    let family = SigningKey::from_bytes(&[83; 32]);
+    let family_pub = verifying_key_to_base64(&family.verifying_key());
+    let control = f.version(
+        2,
+        "control",
+        &format!("membership:{family_pub}"),
+        "kontrola",
+        serde_json::to_string(&acl_tests::member(&f, &family, f.now - 10)).unwrap(),
+    );
+    let list = f.list(1, "list-a");
+    let key = f.network.public_b64();
+    let apply = |settings: &ExchangeSettings| {
+        apply_remote_versions(
+            conn,
+            ApplyContext {
+                settings,
+                network_pub: &f.network.public,
+                peer_key: &key,
+                recipient_b64: Some(&key),
+                now_unix: f.now,
+            },
+            &[list.clone(), control.clone()],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap()
+    };
+
+    // With List2Cart's names the record is not a control record.
+    let report = apply(&ExchangeSettings::LIST2CART);
+    assert_eq!(report.rejected.len(), 1);
+    assert_eq!(report.rejected[0].version_id, control.version_id);
+
+    let report = apply(&settings);
+    assert!(report.rejected.is_empty(), "{:?}", report.rejected);
+    let allowed =
+        allowed_channels_for_recipient(conn, &settings, &f.network.public, &family_pub, f.now)
+            .unwrap();
+    assert!(allowed.contains("kontrola"));
+    assert!(!allowed.contains("control"));
+    let relayable = |settings: &ExchangeSettings| {
+        relayable_control_versions(conn, settings, &f.network.public, f.now)
+            .unwrap()
+            .into_iter()
+            .map(|v| v.version_id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(relayable(&settings), vec![control.version_id.clone()]);
+    assert!(relayable(&ExchangeSettings::LIST2CART).is_empty());
+
+    // The control record goes first even though the list version is older.
+    let channels = ["kontrola".to_owned(), "list:list-a".to_owned()].into();
+    let first = |settings: &ExchangeSettings| {
+        compute_delta_paged(conn, settings, &BTreeMap::new(), &[], &channels, 1 << 20)
+            .unwrap()
+            .versions[0]
+            .version_id
+            .clone()
+    };
+    assert_eq!(first(&settings), control.version_id);
+    assert_eq!(first(&ExchangeSettings::LIST2CART), list.version_id);
 }
 
 #[test]
@@ -309,6 +402,7 @@ fn rejected_version_keeps_coverage_open_until_successful_replay() {
         apply_remote_versions(
             db.test_connection(),
             ApplyContext {
+                settings: &ExchangeSettings::LIST2CART,
                 network_pub: &f.network.public,
                 peer_key: &peer,
                 recipient_b64: Some(&peer),
@@ -363,6 +457,7 @@ fn empty_or_discontinuous_coverage_cannot_skip_unreceived_versions() {
         apply_remote_versions(
             db.test_connection(),
             ApplyContext {
+                settings: &ExchangeSettings::LIST2CART,
                 network_pub: &f.network.public,
                 peer_key: &peer,
                 recipient_b64: Some(&peer),
@@ -437,6 +532,7 @@ fn delta_budget_counts_escaped_json_metadata_and_exact_boundaries() {
     let page = |budget| {
         compute_delta_paged(
             db.test_connection(),
+            &ExchangeSettings::LIST2CART,
             &BTreeMap::new(),
             &[],
             &allowed,
@@ -487,16 +583,44 @@ fn oversized_snapshot_cannot_bypass_the_page_budget() {
         .unwrap();
     let peer = BTreeMap::from([(key, first.version_id)]);
     let allowed = BTreeSet::from(["list:list-a".into()]);
-    let full =
-        compute_delta_paged(db.test_connection(), &peer, &[], &allowed, 1024 * 1024).unwrap();
+    let full = compute_delta_paged(
+        db.test_connection(),
+        &ExchangeSettings::LIST2CART,
+        &peer,
+        &[],
+        &allowed,
+        1024 * 1024,
+    )
+    .unwrap();
     assert_eq!(full.snapshot_versions.len(), 1);
     let length = serde_json::to_vec(&full).unwrap().len();
-    assert!(compute_delta_paged(db.test_connection(), &peer, &[], &allowed, length - 1).is_err());
-    assert!(compute_delta_paged(db.test_connection(), &peer, &[], &allowed, length).is_ok());
+    assert!(
+        compute_delta_paged(
+            db.test_connection(),
+            &ExchangeSettings::LIST2CART,
+            &peer,
+            &[],
+            &allowed,
+            length - 1
+        )
+        .is_err()
+    );
+    assert!(
+        compute_delta_paged(
+            db.test_connection(),
+            &ExchangeSettings::LIST2CART,
+            &peer,
+            &[],
+            &allowed,
+            length
+        )
+        .is_ok()
+    );
     // A new device and an old-hole request below the floor need recovery too,
     // even if MAX is absent or already above the compaction floor.
     let fresh = compute_delta_paged(
         db.test_connection(),
+        &ExchangeSettings::LIST2CART,
         &BTreeMap::new(),
         &[],
         &allowed,
@@ -516,6 +640,7 @@ fn oversized_snapshot_cannot_bypass_the_page_budget() {
     };
     let recovery = compute_delta_paged(
         db.test_connection(),
+        &ExchangeSettings::LIST2CART,
         &high_frontier,
         &[hole],
         &allowed,
@@ -552,6 +677,7 @@ fn old_hole_replays_across_pages_even_when_peer_has_the_highest_uuid() {
             apply_remote_versions(
                 db.test_connection(),
                 ApplyContext {
+                    settings: &ExchangeSettings::LIST2CART,
                     network_pub: &f.network.public,
                     peer_key: &peer,
                     recipient_b64: Some(&peer),
@@ -575,6 +701,7 @@ fn old_hole_replays_across_pages_even_when_peer_has_the_highest_uuid() {
     for _ in 0..20 {
         let batch = compute_delta_paged(
             source.test_connection(),
+            &ExchangeSettings::LIST2CART,
             &get_frontier(destination.test_connection()).unwrap(),
             &list_holes(destination.test_connection()).unwrap(),
             &allowed,
@@ -640,6 +767,7 @@ fn sender_hole_is_not_closed_by_its_own_coverage_claim_and_ack_failure_rolls_bac
         apply_remote_versions(
             db.test_connection(),
             ApplyContext {
+                settings: &ExchangeSettings::LIST2CART,
                 network_pub: &f.network.public,
                 peer_key: &peer,
                 recipient_b64: Some(&peer),
@@ -675,6 +803,7 @@ fn sender_hole_is_not_closed_by_its_own_coverage_claim_and_ack_failure_rolls_bac
         apply_remote_versions(
             db.test_connection(),
             ApplyContext {
+                settings: &ExchangeSettings::LIST2CART,
                 network_pub: &f.network.public,
                 peer_key: &peer,
                 recipient_b64: Some(&peer),
@@ -715,6 +844,7 @@ fn late_rejection_reopens_an_observed_stream_without_blocking_another_channel() 
         apply_remote_versions(
             db.test_connection(),
             ApplyContext {
+                settings: &ExchangeSettings::LIST2CART,
                 network_pub: &f.network.public,
                 peer_key: &peer,
                 recipient_b64: Some(&peer),

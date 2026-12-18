@@ -1,8 +1,8 @@
 use crate::acl_types::{ListPermission, MemberRole};
 use crate::calc::{MAX_SAFE_CENTS, checked_line_total_millis};
 use crate::ledger::{
-    DeltaBatch, HoleRecord, Version, compute_delta_paged_filtered, get_confirmed_frontier,
-    narrow_holes, record_hole, record_rejected_range, update_peer_ack,
+    DeltaBatch, ExchangeSettings, HoleRecord, Version, compute_delta_paged_filtered,
+    get_confirmed_frontier, narrow_holes, record_hole, record_rejected_range, update_peer_ack,
 };
 use crate::models::{
     ControlPayload, PlannedItemSyncPayload, PriceHistorySyncPayload, ProductSyncPayload,
@@ -18,7 +18,8 @@ use syncnet::trust::{MAX_CLOCK_SKEW_SECS, RevocationScope, SignedVersionEnvelope
 pub use syncnet::wire::bundle_v2::ProtectedBundleV2;
 use uuid::Uuid;
 
-pub const PROTOCOL_NAME: &str = "list2cart";
+/// For callers that do not take exchange settings yet.
+pub const PROTOCOL_NAME: &str = ExchangeSettings::LIST2CART.protocol;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RejectedVersion {
@@ -47,6 +48,7 @@ pub struct ProtectedSyncPayload {
 }
 
 pub struct ApplyContext<'a> {
+    pub settings: &'a ExchangeSettings,
     pub network_pub: &'a VerifyingKey,
     pub peer_key: &'a str,
     pub recipient_b64: Option<&'a str>,
@@ -54,6 +56,7 @@ pub struct ApplyContext<'a> {
 }
 
 pub struct ExportRequest<'a> {
+    pub settings: &'a ExchangeSettings,
     pub local_node_id: &'a str,
     pub sender_sk: &'a SigningKey,
     pub network_pub: &'a VerifyingKey,
@@ -458,35 +461,37 @@ pub(crate) fn control_payload_is_relayable(
 
 pub(crate) fn control_version_is_relayable(
     conn: &Connection,
+    settings: &ExchangeSettings,
     network_pub: &VerifyingKey,
     v: &Version,
     now_unix: i64,
 ) -> Result<ControlPayload, String> {
-    let ctrl = verify_control_version_envelope(v, network_pub, conn, now_unix)?;
+    let ctrl = verify_control_version_envelope(v, settings, network_pub, conn, now_unix)?;
     control_payload_is_relayable(conn, network_pub, &ctrl, now_unix)?;
     Ok(ctrl)
 }
 
 pub(crate) fn relayable_control_versions(
     conn: &Connection,
+    settings: &ExchangeSettings,
     network_pub: &VerifyingKey,
     now_unix: i64,
 ) -> Result<Vec<Version>, String> {
     let mut stmt = conn
         .prepare(
             "SELECT version_id,entity,entity_id,node_id,supersedes,archived,payload,created_at,schema_version,channel,author_pub_key,grant_ref,signature,created_at_unix
-             FROM record_versions WHERE channel='control' AND signature!='' AND legacy_imported=0 ORDER BY version_id ASC",
+             FROM record_versions WHERE channel=?1 AND signature!='' AND legacy_imported=0 ORDER BY version_id ASC",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map([], crate::ledger::read_version_row)
+        .query_map([settings.control_channel], crate::ledger::read_version_row)
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<Version>, _>>()
         .map_err(|e| e.to_string())?;
     let mut candidates = Vec::new();
     let mut immutable_ids = BTreeMap::<String, BTreeSet<String>>::new();
     for v in rows {
-        if let Ok(ctrl) = control_version_is_relayable(conn, network_pub, &v, now_unix) {
+        if let Ok(ctrl) = control_version_is_relayable(conn, settings, network_pub, &v, now_unix) {
             let raw = serde_json::to_string(&ctrl).map_err(|e| e.to_string())?;
             let immutable_id = match &ctrl {
                 ControlPayload::ListGrant(g) => Some(g.grant_id.clone()),
@@ -514,12 +519,13 @@ pub(crate) fn relayable_control_versions(
 
 pub(crate) fn relayable_domain_versions(
     conn: &Connection,
+    settings: &ExchangeSettings,
     network_pub: &VerifyingKey,
     channels: &BTreeSet<String>,
     now_unix: i64,
 ) -> Result<Vec<Version>, String> {
     let net_b64 = public_key_to_base64(network_pub.as_bytes());
-    let relayable_controls = relayable_control_versions(conn, network_pub, now_unix)?;
+    let relayable_controls = relayable_control_versions(conn, settings, network_pub, now_unix)?;
     let mut relayable_members = BTreeSet::new();
     let mut relayable_grants = BTreeSet::new();
     for cv in &relayable_controls {
@@ -537,8 +543,8 @@ pub(crate) fn relayable_domain_versions(
     }
     let has_any_control_versions: bool = conn
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM record_versions WHERE channel='control' AND signature!='' AND legacy_imported=0)",
-            [],
+            "SELECT EXISTS(SELECT 1 FROM record_versions WHERE channel=?1 AND signature!='' AND legacy_imported=0)",
+            [settings.control_channel],
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
@@ -546,13 +552,13 @@ pub(crate) fn relayable_domain_versions(
         .prepare(
             "SELECT version_id,entity,entity_id,node_id,supersedes,archived,payload,created_at,schema_version,channel,author_pub_key,grant_ref,signature,created_at_unix
              FROM record_versions
-             WHERE channel!='control' AND signature!='' AND legacy_imported=0
+             WHERE channel!=?1 AND signature!='' AND legacy_imported=0
                AND version_id NOT IN (SELECT version_id FROM pending_projections)
              ORDER BY version_id ASC",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map([], crate::ledger::read_version_row)
+        .query_map([settings.control_channel], crate::ledger::read_version_row)
         .map_err(|e| e.to_string())?;
     let mut verified = Vec::new();
     for row in rows {
@@ -563,8 +569,8 @@ pub(crate) fn relayable_domain_versions(
         if has_any_control_versions && v.author_pub_key != net_b64 {
             let member_in_ledger: bool = conn
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM record_versions WHERE channel='control' AND signature!='' AND legacy_imported=0 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.control_kind')='membership' AND json_extract(payload,'$.data.deviceKey')=?1 ELSE 0 END)",
-                    [&v.author_pub_key],
+                    "SELECT EXISTS(SELECT 1 FROM record_versions WHERE channel=?2 AND signature!='' AND legacy_imported=0 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.control_kind')='membership' AND json_extract(payload,'$.data.deviceKey')=?1 ELSE 0 END)",
+                    params![v.author_pub_key, settings.control_channel],
                     |r| r.get(0),
                 )
                 .map_err(|e| e.to_string())?;
@@ -574,8 +580,8 @@ pub(crate) fn relayable_domain_versions(
             if v.channel.starts_with("list:") {
                 let grant_in_ledger: bool = conn
                     .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM record_versions WHERE channel='control' AND signature!='' AND legacy_imported=0 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.control_kind')='list_grant' AND json_extract(payload,'$.data.grantId')=?1 ELSE 0 END)",
-                        [&v.grant_ref],
+                        "SELECT EXISTS(SELECT 1 FROM record_versions WHERE channel=?2 AND signature!='' AND legacy_imported=0 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.control_kind')='list_grant' AND json_extract(payload,'$.data.grantId')=?1 ELSE 0 END)",
+                        params![v.grant_ref, settings.control_channel],
                         |r| r.get(0),
                     )
                     .map_err(|e| e.to_string())?;
@@ -592,7 +598,7 @@ pub(crate) fn relayable_domain_versions(
             )
             .map_err(|e| e.to_string())?;
         if different_channel
-            || verify_domain_version_auth(conn, network_pub, &v, now_unix).is_err()
+            || verify_domain_version_auth(conn, settings, network_pub, &v, now_unix).is_err()
             || validate_payload_syntax_only(&v).is_err()
             || validate_identity_binding(conn, &v).is_err()
         {
@@ -648,6 +654,7 @@ pub(crate) fn relayable_domain_versions(
 
 fn verify_control_version_envelope(
     v: &Version,
+    settings: &ExchangeSettings,
     network_pub: &VerifyingKey,
     conn: &Connection,
     now_unix: i64,
@@ -670,7 +677,7 @@ fn verify_control_version_envelope(
         signature: v.signature.clone(),
     };
     let signer = env
-        .verify_signature(PROTOCOL_NAME)
+        .verify_signature(settings.protocol)
         .map_err(|e| format!("Neispravan potpis kontrolnog zapisa: {e}"))?;
     let signer_b64 = public_key_to_base64(signer.as_bytes());
     let net_b64 = public_key_to_base64(network_pub.as_bytes());
@@ -686,6 +693,7 @@ fn verify_control_version_envelope(
 
 pub(crate) fn verify_domain_version_auth(
     conn: &Connection,
+    settings: &ExchangeSettings,
     network_pub: &VerifyingKey,
     v: &Version,
     now_unix: i64,
@@ -725,7 +733,7 @@ pub(crate) fn verify_domain_version_auth(
         signature: v.signature.clone(),
     };
     let author_vk = env
-        .verify_signature(PROTOCOL_NAME)
+        .verify_signature(settings.protocol)
         .map_err(|e| format!("Neispravan potpis autora verzije: {e}"))?;
     let author_b64 = public_key_to_base64(author_vk.as_bytes());
     let network_b64 = public_key_to_base64(network_pub.as_bytes());
@@ -1272,8 +1280,10 @@ fn enqueue_pending(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flush_pending_children(
     conn: &Connection,
+    settings: &ExchangeSettings,
     parent_entity: &str,
     parent_sync_id: &str,
     network_pub: &VerifyingKey,
@@ -1351,7 +1361,7 @@ fn flush_pending_children(
             let authority = if allowed.is_some_and(|channels| !channels.contains(&v.channel)) {
                 Err("Primatelj više nema pravo na kanal čekajuće projekcije".into())
             } else {
-                verify_domain_version_auth(conn, network_pub, &v, now_unix)
+                verify_domain_version_auth(conn, settings, network_pub, &v, now_unix)
             };
             if let Err(reason) = authority {
                 if !blocked.iter().any(|entry| entry.version_id == v.version_id) {
@@ -1412,6 +1422,7 @@ pub(crate) fn apply_remote_versions_in_transaction(
         return Err("Primjena zahtijeva transakciju".into());
     }
     let ApplyContext {
+        settings,
         network_pub,
         peer_key,
         recipient_b64,
@@ -1423,10 +1434,14 @@ pub(crate) fn apply_remote_versions_in_transaction(
     let initial_frontier = crate::ledger::get_frontier(tx)?;
 
     // 1. Always process control records BEFORE domain records in the same batch
-    let mut control_versions: Vec<&Version> =
-        versions.iter().filter(|v| v.channel == "control").collect();
-    let mut domain_versions: Vec<&Version> =
-        versions.iter().filter(|v| v.channel != "control").collect();
+    let mut control_versions: Vec<&Version> = versions
+        .iter()
+        .filter(|v| settings.is_control(&v.channel))
+        .collect();
+    let mut domain_versions: Vec<&Version> = versions
+        .iter()
+        .filter(|v| !settings.is_control(&v.channel))
+        .collect();
 
     // Authority proofs precede their delegated envelopes even when a relay
     // published the authority's wrapper later. Revocations of authority or
@@ -1464,7 +1479,7 @@ pub(crate) fn apply_remote_versions_in_transaction(
             }
             continue;
         }
-        match verify_control_version_envelope(v, network_pub, tx, now_unix) {
+        match verify_control_version_envelope(v, settings, network_pub, tx, now_unix) {
             Ok(ctrl) => {
                 if let Err(err) = store_control_record(tx, network_pub, &ctrl, now_unix) {
                     if tx.is_autocommit() {
@@ -1503,6 +1518,7 @@ pub(crate) fn apply_remote_versions_in_transaction(
         Some(rb64) if rb64 == public_key_to_base64(network_pub.as_bytes()) => None,
         Some(rb64) => Some(allowed_channels_for_recipient(
             tx,
+            settings,
             network_pub,
             rb64,
             now_unix,
@@ -1535,7 +1551,7 @@ pub(crate) fn apply_remote_versions_in_transaction(
             continue;
         }
 
-        if let Err(reason) = verify_domain_version_auth(tx, network_pub, v, now_unix) {
+        if let Err(reason) = verify_domain_version_auth(tx, settings, network_pub, v, now_unix) {
             record_rejected_range(tx, peer_key, &v.node_id, &v.channel, &v.version_id)?;
             report.rejected.push(RejectedVersion {
                 version_id: v.version_id.clone(),
@@ -1643,6 +1659,7 @@ pub(crate) fn apply_remote_versions_in_transaction(
         for (entity, id) in parents {
             progress += flush_pending_children(
                 tx,
+                settings,
                 &entity,
                 &id,
                 network_pub,
@@ -1974,6 +1991,7 @@ fn insert_remote_version_row(conn: &Connection, v: &Version) -> Result<(), Strin
 /// Never computes a union of all family members' grants.
 pub fn allowed_channels_for_recipient(
     conn: &Connection,
+    settings: &ExchangeSettings,
     network_pub: &VerifyingKey,
     recipient_pub_b64: &str,
     now_unix: i64,
@@ -2028,7 +2046,7 @@ pub fn allowed_channels_for_recipient(
         return Ok(channels);
     };
 
-    channels.insert("control".to_owned());
+    channels.insert(settings.control_channel.to_owned());
 
     if let Some((role, principal_id)) = role_info
         && role == "own_device"
@@ -2105,6 +2123,7 @@ fn export_protected_bundle_in_snapshot(
     request: ExportRequest<'_>,
 ) -> Result<ProtectedBundleV2, String> {
     let ExportRequest {
+        settings,
         local_node_id,
         sender_sk,
         network_pub,
@@ -2115,7 +2134,8 @@ fn export_protected_bundle_in_snapshot(
         now_unix,
     } = request;
     let recipient_b64 = public_key_to_base64(recipient_pub.as_bytes());
-    let mut allowed = allowed_channels_for_recipient(conn, network_pub, &recipient_b64, now_unix)?;
+    let mut allowed =
+        allowed_channels_for_recipient(conn, settings, network_pub, &recipient_b64, now_unix)?;
 
     let sender_public = public_key_to_base64(sender_sk.verifying_key().as_bytes());
     let budget = crate::ledger::delta_byte_budget(max_bytes);
@@ -2127,13 +2147,13 @@ fn export_protected_bundle_in_snapshot(
         .filter(|n| *n > 0)
         .ok_or("Granica stranice je premala za zaglavlje paketa")?;
     let sender_allowed =
-        allowed_channels_for_recipient(conn, network_pub, &sender_public, now_unix)?;
+        allowed_channels_for_recipient(conn, settings, network_pub, &sender_public, now_unix)?;
     let same_principal = allowed
         .iter()
         .any(|channel| channel.starts_with("private:") && sender_allowed.contains(channel));
     let batch = if recipient_b64 == public_key_to_base64(network_pub.as_bytes()) || same_principal {
-        let mut relayable_ids: BTreeSet<String> = if allowed.contains("control") {
-            relayable_control_versions(conn, network_pub, now_unix)?
+        let mut relayable_ids: BTreeSet<String> = if allowed.contains(settings.control_channel) {
+            relayable_control_versions(conn, settings, network_pub, now_unix)?
                 .into_iter()
                 .map(|v| v.version_id)
                 .collect()
@@ -2141,12 +2161,13 @@ fn export_protected_bundle_in_snapshot(
             BTreeSet::new()
         };
         relayable_ids.extend(
-            relayable_domain_versions(conn, network_pub, &allowed, now_unix)?
+            relayable_domain_versions(conn, settings, network_pub, &allowed, now_unix)?
                 .into_iter()
                 .map(|v| v.version_id),
         );
         compute_delta_paged_filtered(
             conn,
+            settings,
             peer_frontier,
             requested_holes,
             &allowed,
@@ -2157,6 +2178,7 @@ fn export_protected_bundle_in_snapshot(
         allowed.retain(|channel| !channel.starts_with("private:"));
         crate::family::page(
             conn,
+            settings,
             network_pub,
             &recipient_b64,
             &public_key_to_base64(network_pub.as_bytes()),
@@ -2180,7 +2202,7 @@ fn export_protected_bundle_in_snapshot(
     }
 
     ProtectedBundleV2::seal(
-        PROTOCOL_NAME,
+        settings.protocol,
         sender_sk,
         recipient_pub.as_bytes(),
         &plaintext,
@@ -2190,6 +2212,7 @@ fn export_protected_bundle_in_snapshot(
 
 pub fn import_protected_bundle(
     conn: &Connection,
+    settings: &ExchangeSettings,
     recipient_sk: &SigningKey,
     network_pub: &VerifyingKey,
     local_principal_id: &str,
@@ -2197,7 +2220,7 @@ pub fn import_protected_bundle(
     now_unix: i64,
 ) -> Result<ApplyReport, String> {
     let (plaintext, sender_pub_bytes) = bundle
-        .open(PROTOCOL_NAME, recipient_sk)
+        .open(settings.protocol, recipient_sk)
         .map_err(|e| format!("Odbijen v2 paket: {e}"))?;
     let payload: ProtectedSyncPayload = serde_json::from_slice(&plaintext)
         .map_err(|e| format!("Neispravan sadrzaj v2 paketa: {e}"))?;
@@ -2213,8 +2236,14 @@ pub fn import_protected_bundle(
     }
     all_versions.extend(payload.batch.versions);
 
-    let sender_is_own_device =
-        sender_is_own_principal(conn, network_pub, &sender_b64, local_principal_id, now_unix)?;
+    let sender_is_own_device = sender_is_own_principal(
+        conn,
+        settings,
+        network_pub,
+        &sender_b64,
+        local_principal_id,
+        now_unix,
+    )?;
 
     let mut pre_rejected = Vec::new();
     let mut filtered_versions = Vec::with_capacity(all_versions.len());
@@ -2241,8 +2270,10 @@ pub fn import_protected_bundle(
     let mut sender_holes = payload.batch.sender_holes;
     if !sender_is_own_device {
         // Family proofs are a replayed subset, never a complete control stream.
-        covered_ranges.retain(|key, _| crate::ledger::split_frontier_key(key).1 != "control");
-        sender_holes.retain(|key, _| crate::ledger::split_frontier_key(key).1 != "control");
+        covered_ranges
+            .retain(|key, _| !settings.is_control(crate::ledger::split_frontier_key(key).1));
+        sender_holes
+            .retain(|key, _| !settings.is_control(crate::ledger::split_frontier_key(key).1));
     }
     for rejected in &pre_rejected {
         covered_ranges.remove(&crate::ledger::frontier_key(
@@ -2253,6 +2284,7 @@ pub fn import_protected_bundle(
     let mut report = apply_remote_versions(
         conn,
         ApplyContext {
+            settings,
             network_pub,
             peer_key: &sender_b64,
             recipient_b64: Some(&recipient_b64),
@@ -2268,13 +2300,14 @@ pub fn import_protected_bundle(
 
 pub(crate) fn sender_is_own_principal(
     conn: &Connection,
+    settings: &ExchangeSettings,
     network_pub: &VerifyingKey,
     sender_b64: &str,
     local_principal_id: &str,
     now_unix: i64,
 ) -> Result<bool, String> {
     Ok(
-        allowed_channels_for_recipient(conn, network_pub, sender_b64, now_unix)?
+        allowed_channels_for_recipient(conn, settings, network_pub, sender_b64, now_unix)?
             .contains(&format!("private:{local_principal_id}")),
     )
 }

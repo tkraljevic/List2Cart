@@ -4,7 +4,7 @@ use crate::{
         issue_member_role,
     },
     apply::{store_control_record, verify_domain_version_auth},
-    ledger::{PeerRole, Version, record_signed_version},
+    ledger::{ExchangeSettings, PeerRole, Version, record_signed_version},
     models::ControlPayload,
 };
 use chrono::Utc;
@@ -1143,6 +1143,7 @@ pub fn finalize_pairing_in_db(
                 };
                 record_signed_version(
                     &tx,
+                    &ExchangeSettings::default(),
                     signer_node,
                     signer_sk,
                     "membership",
@@ -1250,6 +1251,7 @@ fn resign_local_domain_records(
             let (payload, archived) = crate::db::local_snapshot_for_pairing(conn, entity, &id)?;
             let v = record_signed_version(
                 conn,
+                &ExchangeSettings::default(),
                 &device_b64,
                 device_key,
                 entity,
@@ -1259,7 +1261,13 @@ fn resign_local_domain_records(
                 &channel,
                 "",
             )?;
-            verify_domain_version_auth(conn, network_pub, &v, now_unix)?;
+            verify_domain_version_auth(
+                conn,
+                &ExchangeSettings::default(),
+                network_pub,
+                &v,
+                now_unix,
+            )?;
         }
     }
     Ok(())
@@ -1354,6 +1362,7 @@ pub fn verify_or_recover_peer_access(
             let payload_str = serde_json::to_string(&ctrl_payload).map_err(|e| e.to_string())?;
             record_signed_version(
                 &tx,
+                &ExchangeSettings::default(),
                 &net_b64,
                 root_sk,
                 "membership",
@@ -1372,6 +1381,7 @@ pub fn verify_or_recover_peer_access(
             let payload_str = serde_json::to_string(&ctrl_payload).map_err(|e| e.to_string())?;
             record_signed_version(
                 &tx,
+                &ExchangeSettings::default(),
                 &our_b64,
                 ctx.device_key,
                 "membership",

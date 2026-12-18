@@ -4,8 +4,8 @@ pub use local::{IdentityConflict, LocalEntity, SyncIdentity};
 
 use crate::calc::calculate_line_total_cents;
 use crate::ledger::{
-    CompactionPolicy, LedgerStats, NetworkMember, PeerRole, add_network_member, auto_compact,
-    compute_delta, get_frontier, get_stats, init_ledger_schema, list_network_members,
+    CompactionPolicy, ExchangeSettings, LedgerStats, NetworkMember, PeerRole, add_network_member,
+    auto_compact, compute_delta, get_frontier, get_stats, init_ledger_schema, list_network_members,
     remove_network_member, shared_lists_allows, vacuum_db, verify_peer_identity,
 };
 use crate::models::{
@@ -31,6 +31,7 @@ pub struct UpsertProductInput<'a> {
 pub struct Database {
     conn: Connection,
     identity: local::LocalIdentity,
+    exchange: ExchangeSettings,
 }
 
 /// What a legacy (v1) package brought in.
@@ -116,7 +117,11 @@ impl Database {
     pub fn open(path: &Path) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(|e| format!("Greska baze podataka: {e}"))?;
         let identity = local::LocalIdentity::load(&conn, path)?;
-        let db = Self { conn, identity };
+        let db = Self {
+            conn,
+            identity,
+            exchange: ExchangeSettings::default(),
+        };
         db.init_schema()?;
         db.initialize_local_identity()?;
         crate::content::migrate_inline_product_images(&db.conn, db.blobs_dir().as_deref())?;
@@ -129,6 +134,7 @@ impl Database {
         let db = Self {
             conn,
             identity: local::LocalIdentity::ephemeral(),
+            exchange: ExchangeSettings::default(),
         };
         db.init_schema()?;
         db.initialize_local_identity()?;
@@ -281,7 +287,7 @@ impl Database {
     }
 
     pub fn compact_ledger(&self) -> Result<usize, String> {
-        let deleted = auto_compact(&self.conn, CompactionPolicy::default())?;
+        let deleted = auto_compact(&self.conn, &self.exchange, CompactionPolicy::default())?;
         vacuum_db(&self.conn)?;
         self.set_setting(
             "maintenance_last_success",

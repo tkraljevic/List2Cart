@@ -22,6 +22,7 @@ fn export(
     let bundle = export_protected_bundle_for_recipient(
         conn,
         ExportRequest {
+            settings: &ExchangeSettings::LIST2CART,
             local_node_id: "isolated relay",
             sender_sk: &f.root,
             network_pub: &f.network.public,
@@ -113,6 +114,7 @@ fn setup(f: &Fixture, conn: &Connection, reader: &SigningKey, writer: &SigningKe
     let report = apply_remote_versions(
         conn,
         ApplyContext {
+            settings: &ExchangeSettings::LIST2CART,
             network_pub: &f.network.public,
             peer_key: &f.network.public_b64(),
             recipient_b64: Some(&f.network.public_b64()),
@@ -132,6 +134,7 @@ fn recovery_ctx<'a>(
     key: &'a SigningKey,
 ) -> crate::recovery::RecoveryContext<'a> {
     crate::recovery::RecoveryContext {
+        settings: &ExchangeSettings::LIST2CART,
         conn,
         key,
         network: &f.network.public,
@@ -194,6 +197,7 @@ fn automatic_family_grant_expiry_replaces_partial_data_with_control_only_snapsho
     assert!(
         crate::apply::allowed_channels_for_recipient(
             source.test_connection(),
+            &ExchangeSettings::LIST2CART,
             &f.network.public,
             &peer,
             expiry
@@ -233,6 +237,7 @@ fn automatic_family_grant_expiry_replaces_partial_data_with_control_only_snapsho
     assert!(
         !crate::apply::allowed_channels_for_recipient(
             source.test_connection(),
+            &ExchangeSettings::LIST2CART,
             &f.network.public,
             &peer,
             now
@@ -261,6 +266,7 @@ fn automatic_family_grant_expiry_replaces_partial_data_with_control_only_snapsho
     assert!(
         crate::apply::allowed_channels_for_recipient(
             destination.test_connection(),
+            &ExchangeSettings::LIST2CART,
             &f.network.public,
             &peer,
             now
@@ -547,6 +553,7 @@ fn automatic_family_replaces_obsolete_proofs_and_delivers_regrant_after_revoke()
     assert!(
         !crate::apply::allowed_channels_for_recipient(
             destination.test_connection(),
+            &ExchangeSettings::LIST2CART,
             &f.network.public,
             &public,
             f.now
@@ -575,6 +582,7 @@ fn automatic_family_replaces_obsolete_proofs_and_delivers_regrant_after_revoke()
     assert!(
         crate::apply::allowed_channels_for_recipient(
             destination.test_connection(),
+            &ExchangeSettings::LIST2CART,
             &f.network.public,
             &public,
             f.now
@@ -1000,6 +1008,7 @@ fn family_pages_replay_author_proofs_without_leaking_or_acknowledging_other_cont
         );
         let report = import_protected_bundle(
             destination.test_connection(),
+            &ExchangeSettings::LIST2CART,
             &reader,
             &f.network.public,
             "family-principal",
@@ -1010,6 +1019,7 @@ fn family_pages_replay_author_proofs_without_leaking_or_acknowledging_other_cont
         assert!(report.rejected.is_empty(), "{:?}", report.rejected);
         let replay = import_protected_bundle(
             destination.test_connection(),
+            &ExchangeSettings::LIST2CART,
             &reader,
             &f.network.public,
             "family-principal",
@@ -1104,6 +1114,7 @@ fn family_revocation_and_new_grant_are_replayed_even_above_old_control_frontier(
     assert!(
         import_protected_bundle(
             destination.test_connection(),
+            &ExchangeSettings::LIST2CART,
             &reader,
             &f.network.public,
             "family-principal",
@@ -1158,6 +1169,7 @@ fn family_revocation_and_new_grant_are_replayed_even_above_old_control_frontier(
     assert!(
         import_protected_bundle(
             destination.test_connection(),
+            &ExchangeSettings::LIST2CART,
             &reader,
             &f.network.public,
             "family-principal",
@@ -1171,6 +1183,7 @@ fn family_revocation_and_new_grant_are_replayed_even_above_old_control_frontier(
     assert!(
         !crate::apply::allowed_channels_for_recipient(
             destination.test_connection(),
+            &ExchangeSettings::LIST2CART,
             &f.network.public,
             &public,
             f.now
@@ -1214,6 +1227,7 @@ fn family_revocation_and_new_grant_are_replayed_even_above_old_control_frontier(
     assert!(
         import_protected_bundle(
             destination.test_connection(),
+            &ExchangeSettings::LIST2CART,
             &reader,
             &f.network.public,
             "family-principal",
@@ -1227,6 +1241,7 @@ fn family_revocation_and_new_grant_are_replayed_even_above_old_control_frontier(
     assert!(
         crate::apply::allowed_channels_for_recipient(
             destination.test_connection(),
+            &ExchangeSettings::LIST2CART,
             &f.network.public,
             &public,
             f.now
@@ -1238,6 +1253,7 @@ fn family_revocation_and_new_grant_are_replayed_even_above_old_control_frontier(
     assert!(
         crate::apply::verify_domain_version_auth(
             destination.test_connection(),
+            &ExchangeSettings::LIST2CART,
             &f.network.public,
             &bad_write,
             f.now
@@ -1345,6 +1361,7 @@ fn family_delegation_proof_precedes_envelopes_even_with_later_wrapper_uuid() {
     );
     let report = import_protected_bundle(
         destination.test_connection(),
+        &ExchangeSettings::LIST2CART,
         &reader,
         &f.network.public,
         "family-principal",
@@ -1436,6 +1453,7 @@ fn family_foreign_own_device_does_not_receive_private_data_or_global_control_ack
     .unwrap();
     let report = import_protected_bundle(
         destination.test_connection(),
+        &ExchangeSettings::LIST2CART,
         &reader,
         &f.network.public,
         "family-principal",
@@ -1483,6 +1501,7 @@ fn family_packet_failure_rolls_back_proofs_data_and_progress_then_retries() {
     assert!(
         import_protected_bundle(
             conn,
+            &ExchangeSettings::LIST2CART,
             &reader,
             &f.network.public,
             "family-principal",
@@ -1495,6 +1514,7 @@ fn family_packet_failure_rolls_back_proofs_data_and_progress_then_retries() {
     assert!(
         !crate::apply::allowed_channels_for_recipient(
             conn,
+            &ExchangeSettings::LIST2CART,
             &f.network.public,
             &verifying_key_to_base64(&reader.verifying_key()),
             f.now
@@ -1505,6 +1525,7 @@ fn family_packet_failure_rolls_back_proofs_data_and_progress_then_retries() {
     conn.execute_batch("DROP TRIGGER family_fault").unwrap();
     let report = import_protected_bundle(
         conn,
+        &ExchangeSettings::LIST2CART,
         &reader,
         &f.network.public,
         "family-principal",

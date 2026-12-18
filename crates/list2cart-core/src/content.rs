@@ -372,6 +372,7 @@ pub fn pending_wants(conn: &Connection, limit: usize) -> Result<Vec<String>, Str
 /// missing hashes are silently omitted.
 pub fn fulfill_wants_for_peer(
     conn: &Connection,
+    settings: &crate::ledger::ExchangeSettings,
     blobs_dir: Option<&Path>,
     network_pub: &ed25519_dalek::VerifyingKey,
     peer_key: &[u8; 32],
@@ -385,8 +386,13 @@ pub fn fulfill_wants_for_peer(
         &ed25519_dalek::VerifyingKey::from_bytes(peer_key)
             .map_err(|e| format!("Neispravan kljuc partnera: {e}"))?,
     );
-    let peer_channels =
-        crate::apply::allowed_channels_for_recipient(conn, network_pub, &peer_b64, now_unix)?;
+    let peer_channels = crate::apply::allowed_channels_for_recipient(
+        conn,
+        settings,
+        network_pub,
+        &peer_b64,
+        now_unix,
+    )?;
     if peer_channels.is_empty() {
         return Ok(Vec::new());
     }

@@ -1,9 +1,11 @@
 //! Transport-independent authenticated request -> delta/recovery selection.
 use crate::apply::{
-    ApplyReport, ExportRequest, PROTOCOL_NAME, ProtectedSyncPayload,
-    allowed_channels_for_recipient, export_protected_bundle_for_recipient, import_protected_bundle,
+    ApplyReport, ExportRequest, ProtectedSyncPayload, allowed_channels_for_recipient,
+    export_protected_bundle_for_recipient, import_protected_bundle,
 };
-use crate::ledger::{HoleRecord, get_confirmed_frontier, list_holes, serialized_json_len};
+use crate::ledger::{
+    ExchangeSettings, HoleRecord, get_confirmed_frontier, list_holes, serialized_json_len,
+};
 use crate::recovery::{self, RecoveryContext, SnapshotProgress};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signature, Signer};
@@ -30,11 +32,12 @@ pub struct SyncRequest {
 }
 
 impl SyncRequest {
-    pub(crate) fn signed_bytes(&self) -> Result<Vec<u8>, String> {
+    pub(crate) fn signed_bytes(&self, settings: &ExchangeSettings) -> Result<Vec<u8>, String> {
+        let protocol = settings.protocol;
         let mut bytes = if self.format == 3 {
-            b"list2cart-family-request-v3|".to_vec()
+            format!("{protocol}-family-request-v3|").into_bytes()
         } else {
-            b"list2cart-request-v2|".to_vec()
+            format!("{protocol}-request-v2|").into_bytes()
         };
         bytes.extend(
             serde_json::to_vec(&(
@@ -93,7 +96,7 @@ impl SyncRequest {
             .decode(&self.signature)
             .map_err(|e| e.to_string())?;
         let signature = Signature::from_slice(&signature).map_err(|e| e.to_string())?;
-        key.verify_strict(&self.signed_bytes()?, &signature)
+        key.verify_strict(&self.signed_bytes(ctx.settings)?, &signature)
             .map_err(|_| "Neispravan potpis zahtjeva".to_owned())?;
         if self.format == 3 {
             recovery::family_peer(ctx, &self.sender)
@@ -119,8 +122,10 @@ pub(crate) fn request(ctx: RecoveryContext<'_>, peer: &str) -> Result<SyncReques
     if peer == local {
         return Err("Uređaj se ne može sinkronizirati sam sa sobom".into());
     }
-    let allowed = allowed_channels_for_recipient(ctx.conn, ctx.network, peer, ctx.now)?;
-    let local_allowed = allowed_channels_for_recipient(ctx.conn, ctx.network, &local, ctx.now)?;
+    let allowed =
+        allowed_channels_for_recipient(ctx.conn, ctx.settings, ctx.network, peer, ctx.now)?;
+    let local_allowed =
+        allowed_channels_for_recipient(ctx.conn, ctx.settings, ctx.network, &local, ctx.now)?;
     let allowed: std::collections::BTreeSet<_> =
         allowed.intersection(&local_allowed).cloned().collect();
     let mut frontier = get_confirmed_frontier(ctx.conn, peer)?;
@@ -150,7 +155,11 @@ pub(crate) fn request(ctx: RecoveryContext<'_>, peer: &str) -> Result<SyncReques
         backfill_revisions: revisions,
         signature: String::new(),
     };
-    request.signature = STANDARD.encode(ctx.key.sign(&request.signed_bytes()?).to_bytes());
+    request.signature = STANDARD.encode(
+        ctx.key
+            .sign(&request.signed_bytes(ctx.settings)?)
+            .to_bytes(),
+    );
     if serialized_json_len(&request)? > 65536 {
         return Err("Znanje za razmjenu prelazi 64 KiB".into());
     }
@@ -222,19 +231,27 @@ pub(crate) fn reply(
             Err(err) => return Err(err),
         }
     }
-    let allowed = allowed_channels_for_recipient(ctx.conn, ctx.network, peer, ctx.now)?;
-    let mut relayable_ids: std::collections::BTreeSet<String> = if allowed.contains("control") {
-        crate::apply::relayable_control_versions(ctx.conn, ctx.network, ctx.now)?
-            .into_iter()
-            .map(|v| v.version_id)
-            .collect()
-    } else {
-        std::collections::BTreeSet::new()
-    };
+    let allowed =
+        allowed_channels_for_recipient(ctx.conn, ctx.settings, ctx.network, peer, ctx.now)?;
+    let mut relayable_ids: std::collections::BTreeSet<String> =
+        if allowed.contains(ctx.settings.control_channel) {
+            crate::apply::relayable_control_versions(ctx.conn, ctx.settings, ctx.network, ctx.now)?
+                .into_iter()
+                .map(|v| v.version_id)
+                .collect()
+        } else {
+            std::collections::BTreeSet::new()
+        };
     relayable_ids.extend(
-        crate::apply::relayable_domain_versions(ctx.conn, ctx.network, &allowed, ctx.now)?
-            .into_iter()
-            .map(|v| v.version_id),
+        crate::apply::relayable_domain_versions(
+            ctx.conn,
+            ctx.settings,
+            ctx.network,
+            &allowed,
+            ctx.now,
+        )?
+        .into_iter()
+        .map(|v| v.version_id),
     );
     if replace_lost_snapshot
         || !crate::ledger::recovery_keys_filtered(
@@ -254,6 +271,7 @@ pub(crate) fn reply(
     export_protected_bundle_for_recipient(
         ctx.conn,
         ExportRequest {
+            settings: ctx.settings,
             local_node_id: &public_key_to_base64(ctx.key.verifying_key().as_bytes()),
             sender_sk: ctx.key,
             network_pub: ctx.network,
@@ -271,7 +289,7 @@ pub(crate) fn receive(
     bundle: &ProtectedBundleV2,
 ) -> Result<SyncReceiveOutcome, String> {
     let (plaintext, sender) = bundle
-        .open(PROTOCOL_NAME, ctx.key)
+        .open(ctx.settings.protocol, ctx.key)
         .map_err(|e| e.to_string())?;
     let sender = public_key_to_base64(&sender);
     if recovery::own_peer(&ctx, &sender).is_err() {
@@ -293,6 +311,7 @@ pub(crate) fn receive(
         let has_more = payload.batch.has_more;
         let report = import_protected_bundle(
             ctx.conn,
+            ctx.settings,
             ctx.key,
             ctx.network,
             ctx.principal,
@@ -300,5 +319,58 @@ pub(crate) fn receive(
             ctx.now,
         )?;
         Ok(SyncReceiveOutcome::Delta { report, has_more })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixed_request(format: u8) -> SyncRequest {
+        SyncRequest {
+            format,
+            sender: "posiljatelj".into(),
+            recipient: "primatelj".into(),
+            created_at: 1_700_000_000,
+            nonce: "00000000-0000-4000-8000-000000000000".into(),
+            frontier: BTreeMap::from([("cvor|list:a".into(), "v1".into())]),
+            holes: Vec::new(),
+            recovery: None,
+            backfill_revisions: BTreeMap::from([("list:a".into(), "r1".into())]),
+            signature: String::new(),
+        }
+    }
+
+    #[test]
+    fn default_settings_sign_the_same_request_bytes() {
+        let body = r#"1700000000,"00000000-0000-4000-8000-000000000000",{"cvor|list:a":"v1"},[],null,{"list:a":"r1"}]"#;
+        assert_eq!(
+            String::from_utf8(
+                fixed_request(2)
+                    .signed_bytes(&ExchangeSettings::default())
+                    .unwrap()
+            )
+            .unwrap(),
+            format!(r#"list2cart-request-v2|[2,"posiljatelj","primatelj",{body}"#)
+        );
+        assert_eq!(
+            String::from_utf8(
+                fixed_request(3)
+                    .signed_bytes(&ExchangeSettings::default())
+                    .unwrap()
+            )
+            .unwrap(),
+            format!(r#"list2cart-family-request-v3|[3,"posiljatelj","primatelj",{body}"#)
+        );
+        let other = ExchangeSettings {
+            protocol: "drugi",
+            control_channel: "control",
+        };
+        assert!(
+            fixed_request(2)
+                .signed_bytes(&other)
+                .unwrap()
+                .starts_with(b"drugi-request-v2|[2,")
+        );
     }
 }

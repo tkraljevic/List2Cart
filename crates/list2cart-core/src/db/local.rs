@@ -437,6 +437,7 @@ impl Database {
     ) -> Result<Vec<syncnet::wire::conversation::ContentBlobItem>, String> {
         crate::content::fulfill_wants_for_peer(
             &self.conn,
+            &self.exchange,
             self.blobs_dir().as_deref(),
             &self.identity.network_public,
             peer_key,
@@ -468,6 +469,7 @@ impl Database {
         crate::apply::export_protected_bundle_for_recipient(
             &self.conn,
             crate::apply::ExportRequest {
+                settings: &self.exchange,
                 local_node_id: &self.node_id()?,
                 sender_sk: &self.identity.key,
                 network_pub: &self.identity.network_public,
@@ -487,6 +489,7 @@ impl Database {
     ) -> Result<crate::apply::ApplyReport, String> {
         crate::apply::import_protected_bundle(
             &self.conn,
+            &self.exchange,
             &self.identity.key,
             &self.identity.network_public,
             &self.identity.principal,
@@ -498,6 +501,7 @@ impl Database {
     fn recovery_context(&self) -> crate::recovery::RecoveryContext<'_> {
         crate::recovery::RecoveryContext {
             conn: &self.conn,
+            settings: &self.exchange,
             key: &self.identity.key,
             network: &self.identity.network_public,
             principal: &self.identity.principal,
@@ -714,13 +718,14 @@ impl Database {
                 let role_payload = serde_json::to_string(&role_ctrl).map_err(|e| e.to_string())?;
                 record_signed_version(
                     &tx,
+                    &self.exchange,
                     &public.network_public_key,
                     root,
                     "member_role",
                     &format!("member_role:{}", public.device_public_key),
                     false,
                     &role_payload,
-                    "control",
+                    self.exchange.control_channel,
                     "",
                 )?;
             } else {
@@ -745,13 +750,14 @@ impl Database {
             let payload = serde_json::to_string(&ctrl).map_err(|e| e.to_string())?;
             record_signed_version(
                 &tx,
+                &self.exchange,
                 &public.network_public_key,
                 root,
                 "membership",
                 &format!("membership:{}", public.device_public_key),
                 false,
                 &payload,
-                "control",
+                self.exchange.control_channel,
                 "",
             )?;
             let role_rec = issue_member_role(
@@ -769,13 +775,14 @@ impl Database {
             let role_payload = serde_json::to_string(&role_ctrl).map_err(|e| e.to_string())?;
             record_signed_version(
                 &tx,
+                &self.exchange,
                 &public.network_public_key,
                 root,
                 "member_role",
                 &format!("member_role:{}", public.device_public_key),
                 false,
                 &role_payload,
-                "control",
+                self.exchange.control_channel,
                 "",
             )?;
         } else {
@@ -1665,6 +1672,7 @@ impl Database {
         };
         let version = record_signed_version(
             conn,
+            &self.exchange,
             &self.sync_identity().device_public_key,
             &self.identity.key,
             entity,
@@ -1676,6 +1684,7 @@ impl Database {
         )?;
         verify_domain_version_auth(
             conn,
+            &self.exchange,
             &self.identity.network_public,
             &version,
             Utc::now().timestamp(),
