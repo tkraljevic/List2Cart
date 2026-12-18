@@ -5,7 +5,7 @@ use crate::apply::{
     store_control_record, validate_payload_syntax_only, verify_domain_version_auth,
 };
 use crate::ledger::{Version, record_signed_version};
-use crate::models::{ControlPayload, qty_to_millis};
+use crate::models::{AppControl, ControlPayload, qty_to_millis};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use syncnet::identity::{
     generate_signing_key, load_key, load_or_create_key, parse_public_key, principal_id_from_key,
@@ -685,8 +685,9 @@ impl Database {
             ))?;
             let existing_role: Option<String> = tx.query_row("SELECT raw_json FROM sync_trust_records WHERE kind='member_role' AND subject_key=?1", [&public.device_public_key], |r| r.get(0)).optional().map_err(sql_error)?;
             if let Some(role_json) = existing_role {
-                let ControlPayload::MemberRole(r) = serde_json::from_str(&role_json)
-                    .map_err(|e| format!("Neispravna lokalna uloga clanstva: {e}"))?
+                let ControlPayload::App(AppControl::MemberRole(r)) =
+                    serde_json::from_str(&role_json)
+                        .map_err(|e| format!("Neispravna lokalna uloga clanstva: {e}"))?
                 else {
                     return Err("Neispravan tip uloge clanstva".into());
                 };
@@ -713,7 +714,7 @@ impl Database {
                     },
                 )
                 .map_err(|e| e.to_string())?;
-                let role_ctrl = ControlPayload::MemberRole(role_rec);
+                let role_ctrl = ControlPayload::App(AppControl::MemberRole(role_rec));
                 store_control_record(&tx, &network.public, &role_ctrl, now)?;
                 let role_payload = serde_json::to_string(&role_ctrl).map_err(|e| e.to_string())?;
                 record_signed_version(
@@ -770,7 +771,7 @@ impl Database {
                 validity,
             )
             .map_err(|e| e.to_string())?;
-            let role_ctrl = ControlPayload::MemberRole(role_rec);
+            let role_ctrl = ControlPayload::App(AppControl::MemberRole(role_rec));
             store_control_record(&tx, &network.public, &role_ctrl, now)?;
             let role_payload = serde_json::to_string(&role_ctrl).map_err(|e| e.to_string())?;
             record_signed_version(

@@ -2,7 +2,9 @@ use crate::acl_types::{ListPermission, MemberRole, issue_list_grant, issue_membe
 use crate::apply::{ApplyContext, PROTOCOL_NAME, apply_remote_versions, store_control_record};
 use crate::db::Database;
 use crate::ledger::{ExchangeSettings, Version};
-use crate::models::{ControlPayload, PlannedItemSyncPayload, ShoppingListSyncPayload, Unit};
+use crate::models::{
+    AppControl, ControlPayload, PlannedItemSyncPayload, ShoppingListSyncPayload, Unit,
+};
 use chrono::Utc;
 use ed25519_dalek::SigningKey;
 use rusqlite::{Connection, params};
@@ -207,7 +209,7 @@ fn revoking_one_list_grant_keeps_other_lists_and_membership_active() {
     store_control_record(
         conn,
         &f.network.public,
-        &ControlPayload::MemberRole(role_rec),
+        &ControlPayload::App(AppControl::MemberRole(role_rec)),
         f.now,
     )
     .unwrap();
@@ -226,8 +228,8 @@ fn revoking_one_list_grant_keeps_other_lists_and_membership_active() {
         )
         .unwrap()
     };
-    let a = ControlPayload::ListGrant(grant("grant-revoked", "list-a"));
-    let b = ControlPayload::ListGrant(grant("grant-a", "list-b"));
+    let a = ControlPayload::App(AppControl::ListGrant(grant("grant-revoked", "list-a")));
+    let b = ControlPayload::App(AppControl::ListGrant(grant("grant-a", "list-b")));
     for ctrl in [&a, &b] {
         store_control_record(conn, &f.network.public, ctrl, f.now).unwrap();
     }
@@ -289,7 +291,7 @@ fn revoking_one_list_grant_keeps_other_lists_and_membership_active() {
         .contains("list:list-a"),
         "replaying a revoked grant must not restore it"
     );
-    let renewed = ControlPayload::ListGrant(grant("new-grant-a", "list-a"));
+    let renewed = ControlPayload::App(AppControl::ListGrant(grant("new-grant-a", "list-a")));
     store_control_record(conn, &f.network.public, &renewed, f.now).unwrap();
     assert!(
         allowed_channels_for_recipient(
@@ -1272,7 +1274,7 @@ fn grant_cannot_write_another_list_or_private_entities() {
     store_control_record(
         conn,
         &f.network.public,
-        &ControlPayload::MemberRole(role_rec),
+        &ControlPayload::App(AppControl::MemberRole(role_rec)),
         f.now,
     )
     .unwrap();
@@ -1292,7 +1294,7 @@ fn grant_cannot_write_another_list_or_private_entities() {
     store_control_record(
         conn,
         &f.network.public,
-        &ControlPayload::ListGrant(grant),
+        &ControlPayload::App(AppControl::ListGrant(grant)),
         f.now,
     )
     .unwrap();

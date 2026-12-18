@@ -101,7 +101,7 @@ pub(crate) fn historical_member_role(
     let mut seen_issued = std::collections::BTreeMap::<i64, Vec<u8>>::new();
     let mut seen_principal: Option<String> = None;
     for raw in control_history(conn, "member_role", key)? {
-        let crate::models::ControlPayload::MemberRole(role_rec) =
+        let crate::models::ControlPayload::App(crate::models::AppControl::MemberRole(role_rec)) =
             serde_json::from_str(&raw).map_err(|e| format!("Neispravan povijesni dokaz: {e}"))?
         else {
             continue;
@@ -223,7 +223,7 @@ pub(crate) fn may_store(conn: &Connection, value: ControlIdentity<'_>) -> Result
                 .map_err(|e| format!("Neispravan povijesni dokaz: {e}"))?;
             let (issued, same_target) = match previous {
                 crate::models::ControlPayload::Membership(m) => (m.issued_at, true),
-                crate::models::ControlPayload::MemberRole(r) => {
+                crate::models::ControlPayload::App(crate::models::AppControl::MemberRole(r)) => {
                     (r.issued_at, r.principal_id == value.target)
                 }
                 crate::models::ControlPayload::Ovlast(o) => {

@@ -160,7 +160,7 @@ fn snapshot_and_family_recovery_succeed_after_author_and_admin_revocations_and_s
             )
             .unwrap(),
     );
-    let own_role = ControlPayload::MemberRole(
+    let own_role = ControlPayload::App(AppControl::MemberRole(
         issue_member_role(
             &f.network,
             "own-peer",
@@ -174,7 +174,7 @@ fn snapshot_and_family_recovery_succeed_after_author_and_admin_revocations_and_s
             },
         )
         .unwrap(),
-    );
+    ));
     let own_list_grant = grant(&f, &own_peer_key, "own-a", "list-a", ListPermission::Read);
     let root_own_membership = ControlPayload::Membership(
         f.network
@@ -189,7 +189,7 @@ fn snapshot_and_family_recovery_succeed_after_author_and_admin_revocations_and_s
             )
             .unwrap(),
     );
-    let root_own_role = ControlPayload::MemberRole(
+    let root_own_role = ControlPayload::App(AppControl::MemberRole(
         issue_member_role(
             &f.network,
             "root-own",
@@ -203,7 +203,7 @@ fn snapshot_and_family_recovery_succeed_after_author_and_admin_revocations_and_s
             },
         )
         .unwrap(),
-    );
+    ));
     let reader_member = member(&f, &reader, f.now - 100);
     let reader_grant = grant(&f, &reader, "reader-a", "list-a", ListPermission::Read);
 
@@ -256,7 +256,7 @@ fn snapshot_and_family_recovery_succeed_after_author_and_admin_revocations_and_s
             .sign(&w2_grant_inner.signed_bytes())
             .to_bytes(),
     );
-    let w2_grant = ControlPayload::ListGrant(w2_grant_inner);
+    let w2_grant = ControlPayload::App(AppControl::ListGrant(w2_grant_inner));
 
     let admin2_old = f
         .network
@@ -308,7 +308,7 @@ fn snapshot_and_family_recovery_succeed_after_author_and_admin_revocations_and_s
             .sign(&w3_valid_grant_inner.signed_bytes())
             .to_bytes(),
     );
-    let w3_valid_grant = ControlPayload::ListGrant(w3_valid_grant_inner);
+    let w3_valid_grant = ControlPayload::App(AppControl::ListGrant(w3_valid_grant_inner));
 
     // Stale grant issued at f.now - 30 (after admin2_short at f.now - 40), embedding admin2_old.
     let mut w3_stale_grant_inner = ListGrant {
@@ -328,7 +328,7 @@ fn snapshot_and_family_recovery_succeed_after_author_and_admin_revocations_and_s
             .sign(&w3_stale_grant_inner.signed_bytes())
             .to_bytes(),
     );
-    let w3_stale_grant = ControlPayload::ListGrant(w3_stale_grant_inner);
+    let w3_stale_grant = ControlPayload::App(AppControl::ListGrant(w3_stale_grant_inner));
 
     let f_at_80 = Fixture {
         root: f.root.clone(),

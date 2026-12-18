@@ -5,7 +5,7 @@ use crate::{
     },
     apply::{store_control_record, verify_domain_version_auth},
     ledger::{ExchangeSettings, PeerRole, Version, record_signed_version},
-    models::ControlPayload,
+    models::{AppControl, ControlPayload},
 };
 use chrono::Utc;
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -163,7 +163,7 @@ fn load_active_member_role(
     let Some(raw) = raw else {
         return Ok(None);
     };
-    let ControlPayload::MemberRole(r) = serde_json::from_str(&raw)
+    let ControlPayload::App(AppControl::MemberRole(r)) = serde_json::from_str(&raw)
         .map_err(|e| format!("Neispravna spremljena uloga clanstva: {e}"))?
     else {
         return Ok(None);
@@ -270,7 +270,7 @@ pub fn build_tls_credentials(ctx: &PairingContext<'_>) -> Result<Option<Vec<u8>>
         .map_err(|e| format!("Greska mapiranja grantova: {e}"))?;
     for row in rows {
         let raw = row.map_err(|e| e.to_string())?;
-        if let Ok(ControlPayload::ListGrant(g)) = serde_json::from_str(&raw) {
+        if let Ok(ControlPayload::App(AppControl::ListGrant(g))) = serde_json::from_str(&raw) {
             grants.push(g);
         }
     }
@@ -512,7 +512,7 @@ pub fn prepare_welcome_pack(
         signer_sk,
         "member_role",
         &format!("member_role:{peer_b64}"),
-        &ControlPayload::MemberRole(for_you_role.clone()),
+        &ControlPayload::App(AppControl::MemberRole(for_you_role.clone())),
     )?;
     pack.for_you = Some(for_you_member);
     pack.role_for_you = Some(for_you_role);
@@ -701,7 +701,7 @@ fn sign_list_grant(
         signer_sk,
         "list_grant",
         &format!("list_grant:{}", g.grant_id),
-        &ControlPayload::ListGrant(g.clone()),
+        &ControlPayload::App(AppControl::ListGrant(g.clone())),
     )?;
     Ok(Some((g, gv)))
 }
@@ -755,7 +755,7 @@ pub fn grant_shared_list(ctx: &PairingContext<'_>, list_id: &str) -> Result<(), 
         store_control_record(
             ctx.conn,
             ctx.network_pub,
-            &ControlPayload::ListGrant(grant),
+            &ControlPayload::App(AppControl::ListGrant(grant)),
             now,
         )?;
         insert_control_version_if_missing(ctx.conn, &version)?;
@@ -1005,7 +1005,7 @@ pub fn finalize_pairing_in_db(
         store_control_record(
             &tx,
             &new_net_vk,
-            &ControlPayload::MemberRole(my_role_rec.clone()),
+            &ControlPayload::App(AppControl::MemberRole(my_role_rec.clone())),
             now,
         )?;
         if let Some(ref peer_m) = theirs.mine
@@ -1023,7 +1023,7 @@ pub fn finalize_pairing_in_db(
                 store_control_record(
                     &tx,
                     &new_net_vk,
-                    &ControlPayload::MemberRole(peer_r.clone()),
+                    &ControlPayload::App(AppControl::MemberRole(peer_r.clone())),
                     now,
                 )?;
             }
@@ -1032,7 +1032,12 @@ pub fn finalize_pairing_in_db(
             peer_is_member = true;
         }
         for g in &theirs.grants {
-            store_control_record(&tx, &new_net_vk, &ControlPayload::ListGrant(g.clone()), now)?;
+            store_control_record(
+                &tx,
+                &new_net_vk,
+                &ControlPayload::App(AppControl::ListGrant(g.clone())),
+                now,
+            )?;
         }
         for cv in &theirs.control_versions {
             insert_control_version_if_missing(&tx, cv)?;
@@ -1114,14 +1119,14 @@ pub fn finalize_pairing_in_db(
             let ctrl = ControlPayload::Membership(for_peer.clone());
             store_control_record(&tx, ctx.network_pub, &ctrl, now)?;
             if let Some(ref role_for_peer) = our_pack.role_for_you {
-                let role_ctrl = ControlPayload::MemberRole(role_for_peer.clone());
+                let role_ctrl = ControlPayload::App(AppControl::MemberRole(role_for_peer.clone()));
                 store_control_record(&tx, ctx.network_pub, &role_ctrl, now)?;
             }
             for g in &our_pack.grants {
                 store_control_record(
                     &tx,
                     ctx.network_pub,
-                    &ControlPayload::ListGrant(g.clone()),
+                    &ControlPayload::App(AppControl::ListGrant(g.clone())),
                     now,
                 )?;
             }
@@ -1348,7 +1353,7 @@ pub fn verify_or_recover_peer_access(
         let _ = store_control_record(
             &tx,
             ctx.network_pub,
-            &ControlPayload::MemberRole(role_rec.clone()),
+            &ControlPayload::App(AppControl::MemberRole(role_rec.clone())),
             now,
         );
     }

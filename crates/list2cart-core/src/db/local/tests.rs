@@ -469,7 +469,7 @@ fn join_for_test(source: &Database) -> Database {
     };
     db.init_schema().unwrap();
     let control = ControlPayload::Membership(membership);
-    let role_control = ControlPayload::MemberRole(role_rec);
+    let role_control = ControlPayload::App(AppControl::MemberRole(role_rec));
     for ctrl in [&control, &role_control] {
         store_control_record(
             &db.conn,
@@ -2542,7 +2542,7 @@ fn local_shared_list_mutation_requires_write_grant_and_inherits_the_channel() {
         store_control_record(
             &db.conn,
             &network.public,
-            &ControlPayload::ListGrant(g),
+            &ControlPayload::App(AppControl::ListGrant(g)),
             Utc::now().timestamp(),
         )
         .unwrap();
@@ -2960,7 +2960,9 @@ fn catalog_input<'a>(
 fn replace_own_trust_record(conn: &Connection, device: &str, ctrl: &ControlPayload) {
     let (kind, issued, expires) = match ctrl {
         ControlPayload::Membership(m) => ("membership", m.issued_at, m.expires_at),
-        ControlPayload::MemberRole(r) => ("member_role", r.issued_at, r.expires_at),
+        ControlPayload::App(AppControl::MemberRole(r)) => {
+            ("member_role", r.issued_at, r.expires_at)
+        }
         _ => unreachable!("only own membership and role"),
     };
     let changed = conn
@@ -3008,7 +3010,11 @@ fn expired_own_membership_and_role_still_open_but_give_no_sync_credentials() {
     )
     .unwrap();
     replace_own_trust_record(&db.conn, &device, &ControlPayload::Membership(membership));
-    replace_own_trust_record(&db.conn, &device, &ControlPayload::MemberRole(role));
+    replace_own_trust_record(
+        &db.conn,
+        &device,
+        &ControlPayload::App(AppControl::MemberRole(role)),
+    );
     drop(db);
 
     let reopened = Database::open(&path).unwrap();

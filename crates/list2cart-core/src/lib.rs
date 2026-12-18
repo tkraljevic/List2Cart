@@ -6,6 +6,7 @@ pub mod apply;
 pub mod backfill;
 pub mod calc;
 pub mod content;
+pub mod control;
 pub mod db;
 pub mod excel;
 pub mod exchange;
