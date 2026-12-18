@@ -370,9 +370,17 @@ fn another_control_channel_name_carries_control_records() {
     // The control record goes first even though the list version is older.
     let channels = ["kontrola".to_owned(), "list:list-a".to_owned()].into();
     let first = |settings: &ExchangeSettings| {
-        compute_delta_paged(conn, settings, &BTreeMap::new(), &[], &channels, 1 << 20)
-            .unwrap()
-            .versions[0]
+        compute_delta_paged(
+            conn,
+            settings,
+            &crate::db::compaction_floors(conn).unwrap(),
+            &BTreeMap::new(),
+            &[],
+            &channels,
+            1 << 20,
+        )
+        .unwrap()
+        .versions[0]
             .version_id
             .clone()
     };
@@ -535,6 +543,7 @@ fn delta_budget_counts_escaped_json_metadata_and_exact_boundaries() {
         compute_delta_paged(
             db.test_connection(),
             &ExchangeSettings::LIST2CART,
+            &crate::db::compaction_floors(db.test_connection()).unwrap(),
             &BTreeMap::new(),
             &[],
             &allowed,
@@ -588,6 +597,7 @@ fn oversized_snapshot_cannot_bypass_the_page_budget() {
     let full = compute_delta_paged(
         db.test_connection(),
         &ExchangeSettings::LIST2CART,
+        &crate::db::compaction_floors(db.test_connection()).unwrap(),
         &peer,
         &[],
         &allowed,
@@ -600,6 +610,7 @@ fn oversized_snapshot_cannot_bypass_the_page_budget() {
         compute_delta_paged(
             db.test_connection(),
             &ExchangeSettings::LIST2CART,
+            &crate::db::compaction_floors(db.test_connection()).unwrap(),
             &peer,
             &[],
             &allowed,
@@ -611,6 +622,7 @@ fn oversized_snapshot_cannot_bypass_the_page_budget() {
         compute_delta_paged(
             db.test_connection(),
             &ExchangeSettings::LIST2CART,
+            &crate::db::compaction_floors(db.test_connection()).unwrap(),
             &peer,
             &[],
             &allowed,
@@ -623,6 +635,7 @@ fn oversized_snapshot_cannot_bypass_the_page_budget() {
     let fresh = compute_delta_paged(
         db.test_connection(),
         &ExchangeSettings::LIST2CART,
+        &crate::db::compaction_floors(db.test_connection()).unwrap(),
         &BTreeMap::new(),
         &[],
         &allowed,
@@ -643,6 +656,7 @@ fn oversized_snapshot_cannot_bypass_the_page_budget() {
     let recovery = compute_delta_paged(
         db.test_connection(),
         &ExchangeSettings::LIST2CART,
+        &crate::db::compaction_floors(db.test_connection()).unwrap(),
         &high_frontier,
         &[hole],
         &allowed,
@@ -704,6 +718,7 @@ fn old_hole_replays_across_pages_even_when_peer_has_the_highest_uuid() {
         let batch = compute_delta_paged(
             source.test_connection(),
             &ExchangeSettings::LIST2CART,
+            &crate::db::compaction_floors(source.test_connection()).unwrap(),
             &get_frontier(destination.test_connection()).unwrap(),
             &list_holes(destination.test_connection()).unwrap(),
             &allowed,

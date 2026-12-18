@@ -1,8 +1,9 @@
 use crate::acl_types::{ListPermission, MemberRole};
 use crate::calc::{MAX_SAFE_CENTS, checked_line_total_millis};
 use crate::ledger::{
-    DeltaBatch, ExchangeSettings, HoleRecord, Version, compute_delta_paged_filtered,
-    get_confirmed_frontier, narrow_holes, record_hole, record_rejected_range, update_peer_ack,
+    CompactionFloors, DeltaBatch, ExchangeSettings, HoleRecord, Version,
+    compute_delta_paged_filtered, get_confirmed_frontier, narrow_holes, record_hole,
+    record_rejected_range, update_peer_ack,
 };
 use crate::models::{
     AppControl, ControlPayload, PlannedItemSyncPayload, PriceHistorySyncPayload,
@@ -57,6 +58,8 @@ pub struct ApplyContext<'a> {
 
 pub struct ExportRequest<'a> {
     pub settings: &'a ExchangeSettings,
+    /// The ledger's compaction floors, as the application keeps them.
+    pub floors: &'a CompactionFloors,
     pub local_node_id: &'a str,
     pub sender_sk: &'a SigningKey,
     pub network_pub: &'a VerifyingKey,
@@ -2124,6 +2127,7 @@ fn export_protected_bundle_in_snapshot(
 ) -> Result<ProtectedBundleV2, String> {
     let ExportRequest {
         settings,
+        floors,
         local_node_id,
         sender_sk,
         network_pub,
@@ -2168,6 +2172,7 @@ fn export_protected_bundle_in_snapshot(
         compute_delta_paged_filtered(
             conn,
             settings,
+            floors,
             peer_frontier,
             requested_holes,
             &allowed,
@@ -2179,6 +2184,7 @@ fn export_protected_bundle_in_snapshot(
         crate::family::page(
             conn,
             settings,
+            floors,
             network_pub,
             &recipient_b64,
             &public_key_to_base64(network_pub.as_bytes()),

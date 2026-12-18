@@ -1,4 +1,5 @@
-use chrono::{DateTime, Utc};
+use crate::exchange_schema::migrate_exchange_schema;
+use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -40,52 +41,26 @@ pub fn run_migrations(conn: &Connection) -> Result<(), String> {
     }
     if current_ver < 4 {
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-        tx.execute_batch("
-            CREATE TABLE sync_snapshot_sessions (
-                direction TEXT NOT NULL CHECK(direction IN ('in','out')),
-                snapshot_id TEXT NOT NULL, peer_key TEXT NOT NULL, manifest TEXT NOT NULL,
-                next_offset INTEGER NOT NULL DEFAULT 0, complete INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY(direction,snapshot_id,peer_key));
-            CREATE TABLE sync_snapshot_items (
-                direction TEXT NOT NULL, snapshot_id TEXT NOT NULL, peer_key TEXT NOT NULL,
-                ordinal INTEGER NOT NULL, version_json TEXT NOT NULL,
-                PRIMARY KEY(direction,snapshot_id,peer_key,ordinal),
-                FOREIGN KEY(direction,snapshot_id,peer_key) REFERENCES sync_snapshot_sessions(direction,snapshot_id,peer_key) ON DELETE CASCADE);
-            INSERT INTO schema_migrations(version,applied_at) VALUES (4,datetime('now'));
-        ").map_err(|e| format!("Greska migracije snapshot oporavka: {e}"))?;
+        migrate_exchange_schema(&tx, 4)?;
+        tx.execute_batch(
+            "INSERT INTO schema_migrations(version,applied_at) VALUES (4,datetime('now'));",
+        )
+        .map_err(|e| format!("Greska migracije snapshot oporavka: {e}"))?;
         tx.commit().map_err(|e| e.to_string())?;
     }
 
     if current_ver < 5 {
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-        tx.execute_batch("
-            CREATE TABLE sync_backfill_revisions(channel TEXT PRIMARY KEY,revision TEXT NOT NULL);
-            CREATE TABLE sync_backfill_ack(peer_key TEXT NOT NULL,channel TEXT NOT NULL,revision TEXT NOT NULL,PRIMARY KEY(peer_key,channel));
-            INSERT INTO schema_migrations(version,applied_at) VALUES(5,datetime('now'));
-        ").map_err(|e|format!("Greska migracije naknadnih dopuna: {e}"))?;
-        // An upgraded database may already contain previously unannounced late
-        // arrivals. Force one replay of its signed channels, once at migration.
-        let channels: Vec<String> = {
-            let mut stmt=tx.prepare("SELECT DISTINCT channel FROM record_versions WHERE signature!='' AND legacy_imported=0").map_err(|e|e.to_string())?;
-            stmt.query_map([], |r| r.get(0))
-                .map_err(|e| e.to_string())?
-                .collect::<Result<_, _>>()
-                .map_err(|e| e.to_string())?
-        };
-        for channel in channels {
-            tx.execute(
-                "INSERT INTO sync_backfill_revisions(channel,revision) VALUES(?1,?2)",
-                params![channel, Uuid::new_v4().to_string()],
-            )
-            .map_err(|e| e.to_string())?;
-        }
+        migrate_exchange_schema(&tx, 5)?;
+        tx.execute_batch(
+            "INSERT INTO schema_migrations(version,applied_at) VALUES(5,datetime('now'));",
+        )
+        .map_err(|e| format!("Greska migracije naknadnih dopuna: {e}"))?;
         tx.commit().map_err(|e| e.to_string())?;
     }
     if current_ver < 6 {
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-        tx.execute_batch("UPDATE sync_trust_records SET permission=CASE WHEN json_valid(raw_json) THEN CASE COALESCE(json_extract(raw_json,'$.data.vrsta'),json_extract(raw_json,'$.data.kind')) WHEN 'list_grant' THEN 'list_grant' WHEN 'ovlast' THEN 'ovlast' WHEN 'membership' THEN 'membership' WHEN 'clanstvo' THEN 'membership' ELSE 'legacy_key' END ELSE 'legacy_key' END WHERE kind='revocation';").map_err(|e|e.to_string())?;
-        tx.execute_batch("UPDATE sync_trust_records AS r SET permission='legacy_key' WHERE r.kind='revocation' AND r.permission='list_grant' AND EXISTS(SELECT 1 FROM sync_trust_records t WHERE t.record_id=r.target_id AND (t.kind!='list_grant' OR t.subject_key!=r.subject_key));").map_err(|e|e.to_string())?;
-        crate::acl::apply_revocation_flags(&tx, true)?;
+        migrate_exchange_schema(&tx, 6)?;
         tx.execute(
             "INSERT INTO schema_migrations(version,applied_at) VALUES(6,datetime('now'))",
             [],
@@ -96,33 +71,9 @@ pub fn run_migrations(conn: &Connection) -> Result<(), String> {
     if current_ver < 7 {
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
         add_column_if_missing(&tx, "products", "image_hash", "TEXT NOT NULL DEFAULT ''")?;
+        migrate_exchange_schema(&tx, 7)?;
         tx.execute_batch(
-            "
-            CREATE TABLE IF NOT EXISTS content_blobs (
-                hash TEXT PRIMARY KEY,
-                mime TEXT NOT NULL,
-                size_bytes INTEGER NOT NULL,
-                data BLOB,
-                source TEXT NOT NULL DEFAULT 'local',
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS content_refs (
-                hash TEXT NOT NULL,
-                entity TEXT NOT NULL,
-                entity_id TEXT NOT NULL,
-                channel TEXT NOT NULL DEFAULT '',
-                PRIMARY KEY (hash, entity, entity_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_content_refs_entity ON content_refs(entity, entity_id);
-            CREATE TABLE IF NOT EXISTS content_wants (
-                hash TEXT PRIMARY KEY,
-                mime TEXT NOT NULL,
-                expected_bytes INTEGER NOT NULL DEFAULT 0,
-                channel TEXT NOT NULL DEFAULT '',
-                requested_at TEXT NOT NULL DEFAULT ''
-            );
-            INSERT INTO schema_migrations(version, applied_at) VALUES (7, datetime('now'));
-            ",
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (7, datetime('now'));",
         )
         .map_err(|e| format!("Greska migracije spremista sadrzaja: {e}"))?;
         tx.commit().map_err(|e| e.to_string())?;
@@ -227,7 +178,7 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, Stri
     Ok(false)
 }
 
-fn add_column_if_missing(
+pub(crate) fn add_column_if_missing(
     conn: &Connection,
     table: &str,
     column: &str,
@@ -314,43 +265,6 @@ fn migrate_v1_to_v2(conn: &Connection) -> Result<(), String> {
         &tx,
         "planned_items",
         "archived",
-        "INTEGER NOT NULL DEFAULT 0",
-    )?;
-
-    add_column_if_missing(
-        &tx,
-        "record_versions",
-        "author_pub_key",
-        "TEXT NOT NULL DEFAULT ''",
-    )?;
-    add_column_if_missing(
-        &tx,
-        "record_versions",
-        "grant_ref",
-        "TEXT NOT NULL DEFAULT ''",
-    )?;
-    add_column_if_missing(
-        &tx,
-        "record_versions",
-        "signature",
-        "TEXT NOT NULL DEFAULT ''",
-    )?;
-    add_column_if_missing(
-        &tx,
-        "record_versions",
-        "created_at_unix",
-        "INTEGER NOT NULL DEFAULT 0",
-    )?;
-    add_column_if_missing(
-        &tx,
-        "record_versions",
-        "applied_at",
-        "TEXT NOT NULL DEFAULT ''",
-    )?;
-    add_column_if_missing(
-        &tx,
-        "record_versions",
-        "legacy_imported",
         "INTEGER NOT NULL DEFAULT 0",
     )?;
 
@@ -467,34 +381,6 @@ fn migrate_v1_to_v2(conn: &Connection) -> Result<(), String> {
         }
     }
 
-    // Backfill created_at_unix and legacy_imported on existing unsigned record_versions
-    {
-        let mut stmt = tx
-            .prepare(
-                "SELECT version_id, created_at, signature
-                 FROM record_versions
-                 WHERE created_at_unix = 0",
-            )
-            .map_err(|e| format!("Greska citanja record_versions za migraciju: {e}"))?;
-        let rows: Vec<(String, String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .map_err(|e| format!("Greska mapiranja record_versions: {e}"))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("Greska retka record_versions: {e}"))?;
-
-        for (vid, created_at, signature) in rows {
-            let unix = DateTime::parse_from_rfc3339(&created_at)
-                .map(|dt| dt.timestamp())
-                .unwrap_or(0);
-            let legacy = i32::from(signature.is_empty());
-            tx.execute(
-                "UPDATE record_versions SET created_at_unix = ?1, legacy_imported = ?2 WHERE version_id = ?3",
-                params![unix, legacy, vid],
-            )
-            .map_err(|e| format!("Greska azuriranja record_versions: {e}"))?;
-        }
-    }
-
     tx.execute_batch(
         "
         CREATE UNIQUE INDEX IF NOT EXISTS idx_price_history_sync_id
@@ -505,56 +391,10 @@ fn migrate_v1_to_v2(conn: &Connection) -> Result<(), String> {
             ON planned_items(list_sync_id);
         CREATE INDEX IF NOT EXISTS idx_receipt_items_receipt_sync
             ON receipt_items(receipt_sync_id);
-
-        CREATE TABLE IF NOT EXISTS sync_trust_records (
-            record_id TEXT PRIMARY KEY,
-            kind TEXT NOT NULL,
-            subject_key TEXT NOT NULL,
-            target_id TEXT NOT NULL,
-            permission TEXT NOT NULL,
-            issued_at INTEGER NOT NULL,
-            expires_at INTEGER NOT NULL,
-            revoked INTEGER NOT NULL DEFAULT 0,
-            raw_json TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_trust_subject
-            ON sync_trust_records(subject_key, kind, target_id);
-
-        CREATE TABLE IF NOT EXISTS sync_peer_state (
-            peer_key TEXT NOT NULL,
-            author_node_id TEXT NOT NULL,
-            channel TEXT NOT NULL,
-            acked_version_id TEXT NOT NULL DEFAULT '',
-            highest_seen_id TEXT NOT NULL DEFAULT '',
-            rejected_min_id TEXT NOT NULL DEFAULT '',
-            rejected_max_id TEXT NOT NULL DEFAULT '',
-            PRIMARY KEY (peer_key, author_node_id, channel)
-        );
-
-        CREATE TABLE IF NOT EXISTS sync_holes (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            author_node_id TEXT NOT NULL,
-            channel TEXT NOT NULL,
-            from_version_id TEXT NOT NULL,
-            to_version_id TEXT NOT NULL,
-            UNIQUE(author_node_id, channel, from_version_id, to_version_id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_sync_holes_author_channel
-            ON sync_holes(author_node_id, channel);
-
-        CREATE TABLE IF NOT EXISTS pending_projections (
-            version_id TEXT PRIMARY KEY,
-            entity TEXT NOT NULL,
-            entity_id TEXT NOT NULL,
-            parent_entity TEXT NOT NULL,
-            parent_sync_id TEXT NOT NULL,
-            payload TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_pending_parent
-            ON pending_projections(parent_entity, parent_sync_id);
         ",
     )
     .map_err(|e| format!("Greska kreiranja indeksa i sync tablica: {e}"))?;
+    migrate_exchange_schema(&tx, 2)?;
 
     let now = Utc::now().to_rfc3339();
     tx.execute(
@@ -811,6 +651,59 @@ mod tests {
         assert!(bind_or_verify_device_key_fingerprint(&conn, None).is_err());
         assert!(bind_or_verify_device_key_fingerprint(&conn, Some(&b)).is_err());
         bind_or_verify_device_key_fingerprint(&conn, Some(&a)).unwrap();
+    }
+
+    /// Every schema object in creation order, with the SQL SQLite keeps for it.
+    fn schema_dump(conn: &Connection) -> String {
+        let mut stmt = conn
+            .prepare("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let mut out = String::new();
+        for (kind, name, table, sql) in rows {
+            out.push_str(&format!("-- {kind} {name} on {table}\n"));
+            if let Some(sql) = sql {
+                out.push_str(&format!("{sql};\n"));
+            }
+        }
+        out
+    }
+
+    // The fixtures were taken before the exchange tables got their own schema
+    // function. New and upgraded databases must keep exactly that schema.
+    #[test]
+    fn new_and_upgraded_databases_keep_the_same_schema() {
+        let fresh = crate::db::Database::open_in_memory().unwrap();
+        assert_eq!(
+            schema_dump(fresh.test_connection()),
+            include_str!("../testdata/schema-v8-new.sql")
+        );
+
+        let dir = std::env::temp_dir().join(format!("list2cart-schema-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("legacy.sqlite");
+        let legacy = Connection::open(&path).unwrap();
+        legacy
+            .execute_batch(include_str!("../testdata/legacy-v1.sql"))
+            .unwrap();
+        drop(legacy);
+        let upgraded = crate::db::Database::open(&path).map(|db| schema_dump(db.test_connection()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            upgraded.unwrap(),
+            include_str!("../testdata/schema-v8-upgraded.sql")
+        );
     }
 
     #[test]

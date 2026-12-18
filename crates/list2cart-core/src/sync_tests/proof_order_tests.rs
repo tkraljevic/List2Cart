@@ -602,6 +602,7 @@ fn snapshot_and_family_recovery_succeed_after_author_and_admin_revocations_and_s
         .unwrap();
         let reply = crate::exchange::reply(
             ctx(&f, source.test_connection(), &f.root, &root_principal),
+            &crate::db::compaction_floors(source.test_connection()).unwrap(),
             &req,
             4096,
         )
@@ -628,6 +629,7 @@ fn snapshot_and_family_recovery_succeed_after_author_and_admin_revocations_and_s
     .unwrap();
     let idle_reply = crate::exchange::reply(
         ctx(&f, source.test_connection(), &f.root, &root_principal),
+        &crate::db::compaction_floors(source.test_connection()).unwrap(),
         &ack_req,
         4096,
     )

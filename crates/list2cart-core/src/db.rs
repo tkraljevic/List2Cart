@@ -4,9 +4,10 @@ pub use local::{IdentityConflict, LocalEntity, SyncIdentity};
 
 use crate::calc::calculate_line_total_cents;
 use crate::ledger::{
-    CompactionPolicy, ExchangeSettings, LedgerStats, NetworkMember, PeerRole, add_network_member,
-    auto_compact, compute_delta, get_frontier, get_stats, init_ledger_schema, list_network_members,
-    remove_network_member, shared_lists_allows, vacuum_db, verify_peer_identity,
+    CompactionFloors, CompactionPolicy, ExchangeSettings, LedgerStats, NetworkMember, PeerRole,
+    add_network_member, auto_compact, compute_delta, get_frontier, get_stats, init_ledger_schema,
+    list_network_members, remove_network_member, shared_lists_allows, vacuum_db,
+    verify_peer_identity,
 };
 use crate::models::{
     CartItem, PlannedItem, Product, ReceiptSummary, ShoppingList, Store, StorePrice, SyncBundle,
@@ -106,6 +107,58 @@ fn insert_removed_store(conn: &Connection, name: &str) -> Result<i64, String> {
     )
     .map_err(|e| format!("Greška uvoza trgovine računa: {e}"))?;
     Ok(conn.last_insert_rowid())
+}
+
+/// Paired devices and family members. Created right after the ledger tables,
+/// where the ledger used to create it, so the schema stays as it was.
+pub(crate) fn init_network_members(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS network_members (
+            peer_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            role TEXT NOT NULL,
+            sas_code TEXT NOT NULL,
+            channels TEXT NOT NULL,
+            shared_lists TEXT NOT NULL DEFAULT '*',
+            added_at TEXT NOT NULL
+        );
+        ",
+    )
+    .map_err(|e| format!("Greska inicijalizacije knjige verzija: {e}"))
+}
+
+/// The ledger's compaction floors, kept in `settings` as `compaction_floor:<stream>`.
+pub(crate) fn compaction_floors(conn: &Connection) -> Result<CompactionFloors, String> {
+    let mut stmt = conn
+        .prepare("SELECT key, value FROM settings WHERE key LIKE 'compaction_floor:%'")
+        .map_err(|e| format!("Greska citanja granice sazimanja: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| format!("Greska mapiranja granice sazimanja: {e}"))?;
+    let mut out = CompactionFloors::new();
+    for r in rows {
+        let (k, v) = r.map_err(|e| format!("Greska retka granice sazimanja: {e}"))?;
+        if let Some(fkey) = k.strip_prefix("compaction_floor:") {
+            out.insert(fkey.to_owned(), v);
+        }
+    }
+    Ok(out)
+}
+
+/// Stores a floor for the ledger's compaction; an older floor never replaces a newer one.
+pub(crate) fn raise_compaction_floor(
+    conn: &Connection,
+    stream: &str,
+    version_id: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = CASE WHEN excluded.value > settings.value THEN excluded.value ELSE settings.value END",
+        params![format!("compaction_floor:{stream}"), version_id],
+    )
+    .map_err(|e| format!("Greska zapisa granice sazimanja: {e}"))?;
+    Ok(())
 }
 
 impl Database {
@@ -234,6 +287,7 @@ impl Database {
             .map_err(|e| format!("Greska inicijalizacije sheme: {e}"))?;
 
         init_ledger_schema(&self.conn)?;
+        init_network_members(&self.conn)?;
         crate::migrations::run_migrations(&self.conn)?;
         Ok(())
     }
@@ -287,7 +341,12 @@ impl Database {
     }
 
     pub fn compact_ledger(&self) -> Result<usize, String> {
-        let deleted = auto_compact(&self.conn, &self.exchange, CompactionPolicy::default())?;
+        let deleted = auto_compact(
+            &self.conn,
+            &self.exchange,
+            CompactionPolicy::default(),
+            raise_compaction_floor,
+        )?;
         vacuum_db(&self.conn)?;
         self.set_setting(
             "maintenance_last_success",

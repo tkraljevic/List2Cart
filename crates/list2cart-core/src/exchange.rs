@@ -166,14 +166,16 @@ pub(crate) fn request(ctx: RecoveryContext<'_>, peer: &str) -> Result<SyncReques
     Ok(request)
 }
 
+/// `floors` are the ledger's compaction floors, as the application keeps them.
 pub(crate) fn reply(
     ctx: RecoveryContext<'_>,
+    floors: &crate::ledger::CompactionFloors,
     request: &SyncRequest,
     max_bytes: usize,
 ) -> Result<ProtectedBundleV2, String> {
     request.validate(&ctx)?;
     if request.format == 3 {
-        return crate::family_exchange::reply(ctx, request, max_bytes);
+        return crate::family_exchange::reply(ctx, floors, request, max_bytes);
     }
     let peer = &request.sender;
     let mut replace_lost_snapshot = false;
@@ -256,6 +258,7 @@ pub(crate) fn reply(
     if replace_lost_snapshot
         || !crate::ledger::recovery_keys_filtered(
             ctx.conn,
+            floors,
             &request.frontier,
             &request.holes,
             &allowed,
@@ -272,6 +275,7 @@ pub(crate) fn reply(
         ctx.conn,
         ExportRequest {
             settings: ctx.settings,
+            floors,
             local_node_id: &public_key_to_base64(ctx.key.verifying_key().as_bytes()),
             sender_sk: ctx.key,
             network_pub: ctx.network,
