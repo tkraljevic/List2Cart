@@ -53,7 +53,7 @@ pub(crate) fn atomic(
     conn: &Connection,
     operation: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    let name = format!("l2c_control_{}", Uuid::new_v4().simple());
+    let name = format!("control_{}", Uuid::new_v4().simple());
     conn.execute_batch(&format!("SAVEPOINT {name}"))
         .map_err(|e| e.to_string())?;
     let result = operation().and_then(|()| {
@@ -164,6 +164,8 @@ pub(crate) fn historical_admin<K: ControlKinds>(
     Ok(newest.is_some_and(|authority| authority.verify(network, at).is_ok()))
 }
 
+/// Reads the history from List2Cart's ledger: the channel name `control` and the
+/// `legacy_imported` column are still fixed here, not taken from `ExchangeSettings`.
 pub(crate) fn control_history<K: ControlKinds>(
     conn: &Connection,
     kind: &str,
@@ -197,7 +199,8 @@ pub(crate) struct ControlIdentity<'a> {
 }
 
 /// False means an older signed proof may be retained in the ledger, but cannot
-/// replace the current authority. Grant IDs and principal bindings are immutable.
+/// replace the current authority. Records of `ControlKinds::IMMUTABLE_KINDS` never
+/// change under the same ID, and records of `BOUND_KINDS` never change their target.
 pub(crate) fn may_store<K: ControlKinds>(
     conn: &Connection,
     value: ControlIdentity<'_>,
@@ -235,6 +238,7 @@ pub(crate) fn may_store<K: ControlKinds>(
     if raw == value.raw {
         return Ok(true);
     }
+    // The message names List2Cart's grant; it stays as users already know it.
     if kind == "revocation" || K::IMMUTABLE_KINDS.contains(&kind.as_str()) {
         return Err("Isti ID ovlasti ne smije imati drugi sadržaj; izdajte novi grant".into());
     }

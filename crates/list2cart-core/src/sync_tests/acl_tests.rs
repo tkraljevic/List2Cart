@@ -473,6 +473,45 @@ fn stable_control_ids_cannot_rebind_or_replay_old_memberships() {
 }
 
 #[test]
+fn grant_id_keeps_its_content_even_when_issued_later() {
+    let db = Database::open_in_memory().unwrap();
+    let conn = db.test_connection();
+    let f = Fixture::new();
+    let key = SigningKey::from_bytes(&[83; 32]);
+    let first = grant(&f, &key, "fixed-grant", "list-a", ListPermission::Read);
+    store_control_record(conn, &f.network.public, &first, f.now).unwrap();
+    let later = ControlPayload::App(AppControl::ListGrant(
+        issue_list_grant(
+            &f.network,
+            "fixed-grant",
+            "list-a",
+            &key.verifying_key(),
+            ListPermission::Write,
+            "root",
+            Validity {
+                issued_at: f.now - 5,
+                valid_for_secs: 3600,
+            },
+        )
+        .unwrap(),
+    ));
+    let error = store_control_record(conn, &f.network.public, &later, f.now).unwrap_err();
+    assert!(
+        error.starts_with("Isti ID ovlasti ne smije imati drugi sadržaj"),
+        "{error}"
+    );
+    let (permission, raw): (String, String) = conn
+        .query_row(
+            "SELECT permission, raw_json FROM sync_trust_records WHERE record_id='fixed-grant'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(permission, "read");
+    assert_eq!(raw, serde_json::to_string(&first).unwrap());
+}
+
+#[test]
 fn read_only_and_key_revocations_are_enforced_in_either_arrival_order() {
     for revoke_first in [false, true] {
         let db = Database::open_in_memory().unwrap();
