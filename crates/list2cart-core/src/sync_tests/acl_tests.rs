@@ -1407,3 +1407,146 @@ fn revocation_kind_is_read_as_written() {
         .unwrap();
     assert_eq!(scope, "membership");
 }
+
+fn revoked_flags(conn: &Connection) -> BTreeMap<String, bool> {
+    let mut statement = conn
+        .prepare("SELECT record_id,revoked FROM sync_trust_records WHERE kind!='revocation'")
+        .unwrap();
+    statement
+        .query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// A grant from `root` and one delegated by `admin`, both for `reader`, with a
+/// revocation of the root grant. Returns the keys of admin and reader.
+fn grants_with_one_revoked(conn: &Connection, f: &Fixture) -> (String, String) {
+    let admin = SigningKey::from_bytes(&[144; 32]);
+    let reader = SigningKey::from_bytes(&[145; 32]);
+    let authority = f
+        .network
+        .issue_ovlast("admin", &admin.verifying_key(), "root", f.now - 100, 3600)
+        .unwrap();
+    let mut delegated = ListGrant {
+        network: f.network.public_b64(),
+        grant_id: "delegated-read".into(),
+        list_sync_id: "list-b".into(),
+        recipient_pub_key: verifying_key_to_base64(&reader.verifying_key()),
+        permission: ListPermission::Read,
+        issued_by: "admin".into(),
+        issued_at: f.now - 40,
+        expires_at: syncnet::trust::Expiry::from_wire_unix(f.now + 200),
+        signature: String::new(),
+        admitter: Some(authority.clone()),
+    };
+    delegated.signature = STANDARD.encode(admin.sign(&delegated.signed_bytes()).to_bytes());
+    for ctrl in [
+        ControlPayload::Ovlast(authority),
+        member(f, &reader, f.now - 50),
+        grant(f, &reader, "root-read", "list-a", ListPermission::Read),
+        ControlPayload::App(AppControl::ListGrant(delegated)),
+        revocation(f, &reader, "list_grant", "root-read"),
+    ] {
+        store_control_record(conn, &f.network.public, &ctrl, f.now).unwrap();
+    }
+    (
+        verifying_key_to_base64(&admin.verifying_key()),
+        verifying_key_to_base64(&reader.verifying_key()),
+    )
+}
+
+fn store_legacy_key_revocation(conn: &Connection, f: &Fixture, subject: &str) {
+    conn.execute(
+        "INSERT INTO sync_trust_records VALUES('legacy-revocation','revocation',?1,'',
+         'legacy_key',?2,0,1,'{}')",
+        params![subject, f.now],
+    )
+    .unwrap();
+}
+
+#[test]
+fn list2cart_revocation_scopes_reach_as_before() {
+    let db = Database::open_in_memory().unwrap();
+    let conn = db.test_connection();
+    let f = Fixture::new();
+    let (admin, reader) = grants_with_one_revoked(conn, &f);
+    let ControlPayload::Revocation(by_grant) = revocation(&f, &f.root, "list_grant", "root-read")
+    else {
+        unreachable!()
+    };
+    assert_eq!(crate::acl::revocation_scope(&by_grant), Some("list_grant"));
+    // A grant revocation reaches only the grant it names.
+    assert!(crate::acl::revoked(conn, "list_grant", &reader, "root-read").unwrap());
+    assert!(!crate::acl::revoked(conn, "list_grant", &reader, "delegated-read").unwrap());
+    assert!(!crate::acl::revoked(conn, "membership", &reader, "").unwrap());
+    let flags = revoked_flags(conn);
+    assert!(flags["root-read"]);
+    assert!(!flags["delegated-read"]);
+    assert!(!flags[&format!("membership:{reader}")]);
+
+    // `legacy_key` revokes everything the key has, as membership does, and
+    // what that key admitted as an authority.
+    store_legacy_key_revocation(conn, &f, &admin);
+    crate::acl::apply_revocation_flags(conn, true).unwrap();
+    assert!(crate::acl::revoked(conn, "membership", &admin, "").unwrap());
+    assert!(crate::acl::revoked(conn, "ovlast", &admin, "admin").unwrap());
+    assert!(crate::acl::revoked(conn, "list_grant", &admin, "any").unwrap());
+    assert!(!crate::acl::revoked(conn, "membership", &reader, "").unwrap());
+    let flags = revoked_flags(conn);
+    assert!(flags[&format!("ovlast:{admin}")]);
+    assert!(flags["delegated-read"], "admitted by the revoked key");
+    assert!(flags["root-read"], "the grant revocation still holds");
+    assert!(!flags[&format!("membership:{reader}")]);
+}
+
+/// An application with no control kinds or revocation scopes of its own.
+struct NoOwnKinds;
+
+impl crate::control_acl::ControlKinds for NoOwnKinds {
+    type App = ();
+    const KIND_PATH: &'static str = "$.control_kind";
+    const SUBJECT_PATH: &'static str = "$.data.deviceKey";
+    const ADMITTER_PATH: &'static str = "$.data.admitter.deviceKey";
+    const BOUND_KINDS: &'static [&'static str] = &[];
+    const IMMUTABLE_KINDS: &'static [&'static str] = &[];
+    const RECORD_SCOPES: &'static [&'static str] = &[];
+    const KEY_SCOPES: &'static [&'static str] = &[];
+
+    fn decode(_: &str) -> Result<crate::control::ControlRecord<()>, String> {
+        Err("ova aplikacija ne čita zapise".into())
+    }
+
+    fn bound_identity(_: &()) -> Option<(i64, &str)> {
+        None
+    }
+}
+
+#[test]
+fn general_revocation_scopes_are_only_membership_ovlast_and_the_applications() {
+    use crate::control_acl::{apply_revocation_flags, revocation_scope, revoked};
+    let db = Database::open_in_memory().unwrap();
+    let conn = db.test_connection();
+    let f = Fixture::new();
+    let (admin, reader) = grants_with_one_revoked(conn, &f);
+    store_legacy_key_revocation(conn, &f, &admin);
+    let ControlPayload::Revocation(by_grant) = revocation(&f, &f.root, "list_grant", "root-read")
+    else {
+        unreachable!()
+    };
+    assert_eq!(revocation_scope::<NoOwnKinds>(&by_grant), None);
+    assert!(!revoked::<NoOwnKinds>(conn, "list_grant", &reader, "root-read").unwrap());
+    assert!(!revoked::<NoOwnKinds>(conn, "membership", &admin, "").unwrap());
+    assert!(!revoked::<NoOwnKinds>(conn, "ovlast", &admin, "admin").unwrap());
+    apply_revocation_flags::<NoOwnKinds>(conn, true).unwrap();
+    assert!(revoked_flags(conn).values().all(|revoked| !revoked));
+
+    let ControlPayload::Revocation(by_key) = revocation(&f, &f.root, "clanstvo", "family") else {
+        unreachable!()
+    };
+    assert_eq!(revocation_scope::<NoOwnKinds>(&by_key), Some("membership"));
+    let ControlPayload::Revocation(by_ovlast) = revocation(&f, &f.root, "ovlast", "admin") else {
+        unreachable!()
+    };
+    assert_eq!(revocation_scope::<NoOwnKinds>(&by_ovlast), Some("ovlast"));
+}
